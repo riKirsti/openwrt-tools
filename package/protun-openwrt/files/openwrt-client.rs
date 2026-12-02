@@ -157,7 +157,7 @@ fn open_tun(name: &str, coalesce: bool) -> io::Result<(OwnedFd, libc::ifreq)> {
         flags |= libc::IFF_VNET_HDR;
     }
     request.ifr_ifru.ifru_flags = flags as libc::c_short;
-    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF, &request) } < 0 {
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF, &mut request) } < 0 {
         return Err(io::Error::last_os_error());
     }
     if coalesce {
@@ -223,7 +223,10 @@ fn run(config: Config, private_key: Option<WgClientPrivateKey>, probe: bool) -> 
         Some(create_tun(
             &config.tun_name,
             config.tun_mtu,
-            matches!(config.protocol, config::ProtocolChoice::Stealth),
+            matches!(
+                config.protocol,
+                config::ProtocolChoice::Stealth | config::ProtocolChoice::WireguardUdp
+            ),
         )?)
     };
     // Coalesce wakeups while retaining the latest state, including disconnects.
