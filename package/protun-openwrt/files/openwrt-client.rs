@@ -90,29 +90,25 @@ fn device_index(device: &CString) -> u32 {
     unsafe { libc::if_nametoindex(device.as_ptr()) }
 }
 
-fn create_tun(name: &str, mtu: Option<u16>, coalesce: bool) -> io::Result<OwnedFd> {
+fn create_tun(name: &str, mtu: Option<u16>) -> io::Result<OwnedFd> {
     let name_c = CString::new(name).map_err(|_| failure("Invalid TUN name"))?;
     if device_index(&name_c) != 0 {
         return Err(failure(
             "TUN name already exists; refusing to attach to an existing device",
         ));
     }
-    let (fd, mut request) = if coalesce {
-        match open_tun(name, true) {
-            Ok(tun) => tun,
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTTY)
-                ) =>
-            {
-                eprintln!("protun: receive coalescing unavailable: {error}");
-                open_tun(name, false)?
-            }
-            Err(error) => return Err(error),
+    let (fd, mut request) = match open_tun(name, true) {
+        Ok(tun) => tun,
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTTY)
+            ) =>
+        {
+            eprintln!("protun: receive coalescing unavailable: {error}");
+            open_tun(name, false)?
         }
-    } else {
-        open_tun(name, false)?
+        Err(error) => return Err(error),
     };
     let control = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if control < 0 {
@@ -220,14 +216,7 @@ fn run(config: Config, private_key: Option<WgClientPrivateKey>, probe: bool) -> 
     let tun = if probe {
         None
     } else {
-        Some(create_tun(
-            &config.tun_name,
-            config.tun_mtu,
-            matches!(
-                config.protocol,
-                config::ProtocolChoice::Stealth | config::ProtocolChoice::WireguardUdp
-            ),
-        )?)
+        Some(create_tun(&config.tun_name, config.tun_mtu)?)
     };
     // Coalesce wakeups while retaining the latest state, including disconnects.
     // Callbacks never block on a full queue or build an unbounded backlog.
