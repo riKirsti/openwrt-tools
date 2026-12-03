@@ -97,22 +97,19 @@ fn create_tun(name: &str, mtu: Option<u16>) -> io::Result<OwnedFd> {
             "TUN name already exists; refusing to attach to an existing device",
         ));
     }
-    let fd: OwnedFd = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open("/dev/net/tun")?
-        .into();
-    // libc's target-specific ifreq layout avoids hard-coded ioctl buffer sizes.
-    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (dest, src) in request.ifr_name.iter_mut().zip(name.bytes()) {
-        *dest = src as libc::c_char;
-    }
-    request.ifr_ifru.ifru_flags =
-        (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as libc::c_short;
-    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF, &request) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let (fd, mut request) = match open_tun(name, true) {
+        Ok(tun) => tun,
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTTY)
+            ) =>
+        {
+            eprintln!("protun: receive coalescing unavailable: {error}");
+            open_tun(name, false)?
+        }
+        Err(error) => return Err(error),
+    };
     let control = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if control < 0 {
         return Err(io::Error::last_os_error());
@@ -130,12 +127,47 @@ fn create_tun(name: &str, mtu: Option<u16>) -> io::Result<OwnedFd> {
     if unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut request) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    request.ifr_ifru.ifru_flags = unsafe { request.ifr_ifru.ifru_flags } | libc::IFF_UP as libc::c_short;
+    request.ifr_ifru.ifru_flags =
+        unsafe { request.ifr_ifru.ifru_flags } | libc::IFF_UP as libc::c_short;
     if unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCSIFFLAGS as _, &request) } < 0 {
         return Err(io::Error::last_os_error());
     }
     // OpenWrt owns addresses and routes. Closing the descriptor removes the device.
     Ok(fd)
+}
+
+fn open_tun(name: &str, coalesce: bool) -> io::Result<(OwnedFd, libc::ifreq)> {
+    let fd: OwnedFd = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open("/dev/net/tun")?
+        .into();
+    // libc's target-specific ifreq layout avoids hard-coded ioctl buffer sizes.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dest, src) in request.ifr_name.iter_mut().zip(name.bytes()) {
+        *dest = src as libc::c_char;
+    }
+    let mut flags = libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL;
+    if coalesce {
+        flags |= libc::IFF_VNET_HDR;
+    }
+    request.ifr_ifru.ifru_flags = flags as libc::c_short;
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF, &mut request) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if coalesce {
+        protun_next::linux::prepare_receive_coalescing(fd.as_raw_fd()).map_err(
+            |error| match error {
+                protun_next::Error::Io(error) => error,
+                protun_next::Error::Invalid(_) => {
+                    io::Error::from_raw_os_error(libc::EOPNOTSUPP)
+                }
+                error => io::Error::other(error),
+            },
+        )?;
+    }
+    Ok((fd, request))
 }
 
 fn protect(fd: i32, uplink: &CString, mark: Option<u32>) -> bool {
