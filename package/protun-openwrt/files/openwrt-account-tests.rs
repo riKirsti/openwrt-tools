@@ -39,6 +39,9 @@ fn server(
             reader.read_line(&mut first).unwrap();
             let mut length = 0;
             let mut authorized = false;
+            let mut sdk_versions = None;
+            let mut user_agent = None;
+            let mut app_version = None;
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -49,11 +52,20 @@ fn server(
                     match key.to_ascii_lowercase().as_str() {
                         "content-length" => length = value.trim().parse().unwrap(),
                         "authorization" => authorized = value.trim() == "Bearer fixture-access",
+                        "x-pm-sdk-versions" => {
+                            assert!(sdk_versions.replace(value.trim().to_owned()).is_none());
+                        }
+                        "x-pm-origin-sdk" => panic!("compatibility call disclosed an origin SDK"),
+                        "user-agent" => user_agent = Some(value.trim().to_owned()),
+                        "x-pm-appversion" => app_version = Some(value.trim().to_owned()),
                         _ => {}
                     }
                 }
             }
             assert!(authorized, "imported authorization was not sent");
+            assert_eq!(sdk_versions.as_deref(), Some("muon@3.0.0"));
+            assert_eq!(user_agent.as_deref(), Some(auth::VPN_USER_AGENT));
+            assert_eq!(app_version.as_deref(), Some(auth::VPN_APP_VERSION));
             assert!(length < 1024 * 1024);
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
@@ -80,14 +92,14 @@ fn server(
 async fn api(url: &str) -> io::Result<Api<impl Context<SessionKey = ()>>> {
     let saved = json!({"username":"fixture","session":{"UID":"fixture-id","AccessToken":"fixture-access","RefreshToken":"fixture-refresh","Scopes":["vpn"]}});
     let store = LegacyStore::new(None, saved)?;
-    let sdk = Sdk::new("protun-openwrt-account-test", "1.0.0").unwrap();
+    let sdk = Sdk::new("protun-openwrt-account", env!("CARGO_PKG_VERSION")).unwrap();
     let os = account_io::Os {
         clock: Default::default(),
         dialer: Default::default(),
         resolver: Default::default(),
     };
     let client = muon::Client::builder(
-        App::new("linux-vpn-gui@5.8.7+aarch64").unwrap(),
+        auth::vpn_app().unwrap(),
         environment(url, true)?,
     )
     .with_operating_system(os, rand::rng())

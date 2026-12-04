@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{decode_key, failure, interface_name, read_file};
+use super::{auth, decode_key, failure, interface_name, read_file};
 use protun_next::api::connection::{
     CertificateDuration, ConnectionMode, InitialConnectionConfig, IpAddress, MuonEnv, PeerInfo,
     SniStrategy, WgClientPrivateKey, WgPeerPublicKey,
@@ -92,11 +92,27 @@ impl Settings {
 #[serde(deny_unknown_fields)]
 pub struct Agent {
     pub app_version: String,
+    pub user_agent: Option<String>,
     pub login_app_version: String,
+    pub login_user_agent: Option<String>,
     pub cache_dir: String,
     #[serde(default)]
     pub settings: Settings,
     pub certificate_duration_days: Option<u32>,
+}
+
+impl Agent {
+    pub(super) fn app(&self) -> io::Result<muon::App> {
+        auth::configured_app(&self.app_version, self.user_agent.as_deref(), "user_agent")
+    }
+
+    pub(super) fn login_app(&self) -> io::Result<muon::App> {
+        auth::configured_app(
+            &self.login_app_version,
+            self.login_user_agent.as_deref(),
+            "login_user_agent",
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -170,17 +186,8 @@ impl Config {
                     "Local Agent mode uses its certificate/key cache; remove private_key_file",
                 ));
             }
-            for version in [&agent.app_version, &agent.login_app_version] {
-                let app =
-                    muon::App::new(version).map_err(|_| failure("Invalid Proton app version"))?;
-                if app.app_version().name().is_none() {
-                    return Err(failure(
-                        "Use a qualified Proton app version such as platform-product@version",
-                    ));
-                }
-            }
-            let app = muon::App::new(&agent.app_version)
-                .map_err(|_| failure("Invalid VPN app version"))?;
+            agent.login_app()?;
+            let app = agent.app()?;
             if app
                 .app_version()
                 .name()
@@ -315,9 +322,10 @@ impl Config {
         private_key: Option<WgClientPrivateKey>,
     ) -> io::Result<InitialConnectionConfig> {
         let connection_mode = if let Some(agent) = &self.local_agent {
+            let app = agent.app()?;
             ConnectionMode::LocalAgent {
-                user_agent: concat!("protun-openwrt/", env!("CARGO_PKG_VERSION")).into(),
-                app_version: agent.app_version.clone(),
+                user_agent: app.user_agent().as_ref().into(),
+                app_version: app.app_version().to_string(),
                 settings: agent.settings.upstream()?,
                 muon_env: MuonEnv::Prod,
                 certificate_duration: agent
@@ -420,13 +428,32 @@ mod tests {
         );
     }
     #[test]
+    fn an_explicit_login_pair_does_not_change_the_child_pair() {
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "login_app_version": "linux-vpn-gui@5.8.8+aarch64",
+            "login_user_agent": "ProtonVPN/5.8.8 (Linux; fixture/1)",
+            "app_version": "linux-vpn-cli@5.8.9+aarch64",
+            "user_agent": "ProtonVPN/5.8.9 (Linux; fixture/1)",
+            "cache_dir": "/tmp/fixture-session"
+        })).unwrap();
+        let parent = agent.login_app().unwrap();
+        let child = agent.app().unwrap();
+        assert_eq!(parent.app_version().name().unwrap().to_string(), "linux-vpn-gui");
+        assert_eq!(parent.user_agent().as_ref(), "ProtonVPN/5.8.8 (Linux; fixture/1)");
+        assert_eq!(child.app_version().name().unwrap().to_string(), "linux-vpn-cli");
+        assert_eq!(child.user_agent().as_ref(), "ProtonVPN/5.8.9 (Linux; fixture/1)");
+    }
+
+    #[test]
     fn local_agent_mode_passes_all_settings_to_the_engine() {
         let mut c = fixture();
         c.private_key_file = None;
         c.server_name = Some("test.example".into());
         c.local_agent = Some(Agent {
-            app_version: "linux-vpn@3.0.5".into(),
-            login_app_version: "linux-vpn@3.0.5".into(),
+            app_version: "linux-vpn-openwrt@3.0.5".into(),
+            user_agent: None,
+            login_app_version: "linux-vpn-openwrt@3.0.5".into(),
+            login_user_agent: None,
             cache_dir: "/etc/protun/session".into(),
             certificate_duration_days: Some(7),
             settings: Settings {
@@ -440,6 +467,8 @@ mod tests {
         });
         c.validate().unwrap();
         let ConnectionMode::LocalAgent {
+            user_agent,
+            app_version,
             settings,
             certificate_duration,
             ..
@@ -447,6 +476,8 @@ mod tests {
         else {
             panic!("Local Agent mode was not selected")
         };
+        assert_eq!(user_agent, auth::VPN_USER_AGENT);
+        assert_eq!(app_version, auth::VPN_APP_VERSION);
         assert_eq!(
             settings.netshield_level,
             Some(NetshieldLevel::AdultAndAdsAndMalwareFilter)
