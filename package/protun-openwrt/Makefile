@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=protun-openwrt
 PKG_VERSION:=3.0.5
-PKG_RELEASE:=19
+PKG_RELEASE:=20
 
 PKG_SOURCE:=protunnext-$(PKG_VERSION).tar.gz
 PKG_SOURCE_COMMIT:=0774c56b4635e66b60e61595f3fb28d660c0c5ec
@@ -22,8 +22,21 @@ TOOLS_DESCRIPTION:=OpenWrt Proton VPN client with UDP, TCP, Stealth and Local Ag
 TOOLS_CRATE:=protun-next
 TOOLS_DEPENDS:=+kmod-tun +jsonfilter
 
+MUON_VERSION:=3.0.0
+MUON_SOURCE:=muon-$(MUON_VERSION).crate
+
+define Download/muon
+  FILE:=$(MUON_SOURCE)
+  URL:=https://rust-registry.proton.me/downloads
+  URL_FILE:=muon@$(MUON_VERSION).crate
+  HASH:=d06175b95acecae21bfaf373f98520ffd6c5fc0627e58d70e6a4a5edc93dc24c
+endef
+
 define TOOLS_EXTRA_PREPARE
 	$(CP) ./files/openwrt-*.rs $(PKG_BUILD_DIR)/
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)/vendor/muon
+	$(TAR) -xzf $(DL_DIR)/$(MUON_SOURCE) -C $(PKG_BUILD_DIR)/vendor/muon --strip-components=1
+	patch -d $(PKG_BUILD_DIR)/vendor/muon -p1 --batch < ./files/muon-account-sdk.patch
 endef
 
 PROTUN_CLIENT_FLAGS = $(TOOLS_CARGO_FLAGS) --bin protun-openwrt \
@@ -65,4 +78,5 @@ define Package/$(PKG_NAME)/conffiles
 /etc/protun/
 endef
 
+$(eval $(call Download,muon))
 $(eval $(call BuildPackage,$(PKG_NAME)))

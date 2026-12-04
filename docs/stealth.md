@@ -63,11 +63,18 @@ through the private session cache. Each peer requires the correct `server_name`
 for Local Agent TLS verification. The cache's parent directory must exist.
 
 `app_version` and `login_app_version` are qualified Proton API app-version
-identifiers. The example `linux-vpn-openwrt@3.0.5` identifies this custom client,
-not an official Proton app. Local format validation does not prove backend
-acceptance; an actual login is required to establish that Proton accepts the
-configured identifier and session-fork flow. Do not invent a successful result
-from a build or substitute an official app identity without understanding it.
+identifiers. The OpenWrt package uses the same Linux VPN request profile as its
+account compatibility command. Existing files with the packaged legacy
+`linux-vpn-openwrt@...` identity select that profile at runtime. For other
+app versions, set `user_agent` alongside `app_version` and
+`login_user_agent` alongside `login_app_version`. If a user agent starts
+with `ProtonVPN/`, its version must match the corresponding app version
+before any build metadata. Both pairs are validated before login.
+
+The login pair is used for authentication. The VPN pair identifies the fork
+target and the Local Agent session. The certificate label is generated from
+the VPN pair and may change at the next certificate refresh. An existing
+cached session fork may need fresh authorization after a profile change.
 
 With the service stopped, run:
 
@@ -83,6 +90,12 @@ password, and an authenticator code if TOTP is required. Password/code input is
 hidden and is not accepted in command-line arguments or stored in configuration.
 It uses Muon's production SRP/TOTP and session-fork APIs, with production API TLS
 verification/pins. The development `test_utils` login helper is not used.
+
+Proton HTTPS API calls require HTTP/2 over TLS 1.3. The package sends no API
+request if the TLS handshake does not negotiate `h2`. This applies to
+standalone login, Local Agent HTTPS requests, account commands, and the
+controller's public transport-port lookup. The latter sends no account
+credentials and retains its 1 MiB response limit and cached metadata on failure.
 
 Direct hardware-security-key/FIDO2 interaction and CAPTCHA UI are not implemented.
 For an existing authenticated session, an integration can supply a session fork:

@@ -27,6 +27,47 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const VPN_APP_VERSION: &str = "linux-vpn-gui@5.8.7+aarch64";
+pub(super) const VPN_USER_AGENT: &str = "ProtonVPN/5.8.7 (Linux; ubuntu/24.04)";
+
+pub(super) fn vpn_app() -> io::Result<App> {
+    configured_app(VPN_APP_VERSION, None, "user_agent")
+}
+
+pub(super) fn configured_app(
+    configured: &str,
+    user_agent: Option<&str>,
+    ua_field: &str,
+) -> io::Result<App> {
+    let version = match configured.split_once('@') {
+        Some(("linux-vpn-openwrt", _)) => VPN_APP_VERSION,
+        _ => configured,
+    };
+    let app = App::new(version).map_err(|_| failure("Invalid Proton app version"))?;
+    let version_number = app.app_version().version().ok_or_else(|| {
+        failure("Use a qualified Proton app version such as platform-product@version")
+    })?;
+    let user_agent = user_agent
+        .or((version == VPN_APP_VERSION).then_some(VPN_USER_AGENT))
+        .ok_or_else(|| failure(&format!("Set local_agent.{ua_field} for a custom app version")))?;
+    if user_agent.is_empty()
+        || user_agent.trim() != user_agent
+        || !user_agent.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+    {
+        return Err(failure(&format!("Invalid local_agent.{ua_field}")));
+    }
+    if let Some(reported) = user_agent.strip_prefix("ProtonVPN/") {
+        let version_number = version_number.to_string();
+        let core = version_number.split('+').next().unwrap_or_default();
+        if reported.split_ascii_whitespace().next() != Some(core) {
+            return Err(failure(&format!(
+                "local_agent.{ua_field} ProtonVPN version must match the app version"
+            )));
+        }
+    }
+    Ok(app.with_user_agent(user_agent))
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Clock(Instant);
 impl Default for Clock {
@@ -200,6 +241,12 @@ pub(super) fn prompt(label: &str, secret: bool) -> io::Result<String> {
     }
     String::from_utf8(bytes).map_err(|_| failure("Login input must be UTF-8"))
 }
+pub(super) async fn prompt_secret_async(label: &'static str) -> io::Result<String> {
+    // Keep Muon's connection driver running while the terminal waits for input.
+    tokio::task::spawn_blocking(move || prompt(label, true))
+        .await
+        .map_err(|_| failure("Secret terminal input could not finish"))?
+}
 pub(super) fn erase(value: &mut String) {
     // Overwriting with zero bytes preserves UTF-8 validity. The SDK may have its
     // own copies; this only erases the command's owned prompt buffer.
@@ -214,14 +261,17 @@ pub fn login(config: &Config, cache: &DiskCache) -> io::Result<()> {
         .local_agent
         .as_ref()
         .ok_or_else(|| failure("Configure local_agent before login"))?;
+    let app = agent.login_app()?;
+    let child = agent.app()?;
+    let fork_target = child.app_version().name()
+        .ok_or_else(|| failure("Missing VPN app name"))?
+        .to_string();
     let username = prompt("Proton username: ", false)?;
     let mut password = prompt("Proton password: ", true)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let result=runtime.block_on(async {
-        let app=App::new(&agent.login_app_version).map_err(|_|failure("Invalid login app version"))?
-            .with_user_agent(concat!("protun-openwrt/",env!("CARGO_PKG_VERSION")));
         let jar=Jar::default();
         let session=muon::Client::builder(app,Environment::new_prod())
             .with_operating_system(Os { clock:Clock::default(), dialer:Dialer {
@@ -236,7 +286,7 @@ pub fn login(config: &Config, cache: &DiskCache) -> io::Result<()> {
             LoginFlow::Ok(session,_)=>session,
             LoginFlow::TwoFactor(flow,_)=>{
                 if !flow.has_totp(){return Err(failure("This account requires a hardware security key; use --import-session from an authenticated client"))}
-                let mut code=prompt("Proton authenticator code: ",true)?;
+                let mut code=prompt_secret_async("Proton authenticator code: ").await?;
                 let result=tokio::time::timeout(Duration::from_secs(60),flow.totp(&code)).await;
                 erase(&mut code);
                 result.map_err(|_|failure("Two-factor login timed out"))?
@@ -244,9 +294,7 @@ pub fn login(config: &Config, cache: &DiskCache) -> io::Result<()> {
             },
             LoginFlow::Failed {..}=>return Err(failure("Proton login failed; verify credentials, app version and account verification requirements")),
         };
-        let child=App::new(&agent.app_version).map_err(|_|failure("Invalid VPN app version"))?;
-        let name = child.app_version().name().ok_or_else(|| failure("Missing VPN app name"))?;
-        let fork = tokio::time::timeout(Duration::from_secs(60), session.fork(name.to_string()).send())
+        let fork = tokio::time::timeout(Duration::from_secs(60), session.fork(fork_target).send())
             .await.map_err(|_| failure("Session fork timed out"))?;
         let selector = match fork {
             ForkFlowResult::Success(_, selector) => selector,
@@ -266,6 +314,28 @@ pub fn login(config: &Config, cache: &DiskCache) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packaged_legacy_identity_uses_the_vpn_profile_for_login_and_fork() {
+        for configured in [VPN_APP_VERSION, "linux-vpn-openwrt@3.0.5", "linux-vpn-openwrt@1.0.0"] {
+            let app = configured_app(configured, None, "user_agent").unwrap();
+            assert_eq!(app.app_version().to_string(), VPN_APP_VERSION);
+            assert_eq!(app.app_version().name().unwrap().to_string(), "linux-vpn-gui");
+            assert_eq!(app.user_agent().as_ref(), VPN_USER_AGENT);
+        }
+    }
+
+    #[test]
+    fn custom_identity_requires_a_matching_user_agent() {
+        let version = "linux-vpn-gui@5.8.8+aarch64";
+        for ua in [None, Some(""), Some("fixture\nvalue"), Some(VPN_USER_AGENT)] {
+            assert!(configured_app(version, ua, "login_user_agent")
+                .unwrap_err().to_string().contains("login_user_agent"));
+        }
+        let user_agent = "ProtonVPN/5.8.8 (Linux; fixture/1)";
+        let app = configured_app(version, Some(user_agent), "user_agent").unwrap();
+        assert_eq!(app.to_string(), format!("{version} ({user_agent})"));
+    }
+
     #[test]
     fn cookies_are_scoped_and_updates_replace_old_values() {
         let vpn = Url::parse("https://vpn-api.proton.me/").unwrap();

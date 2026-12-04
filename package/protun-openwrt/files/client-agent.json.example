@@ -8,8 +8,8 @@
   "tls_ports": [443],
   "connect_timeout_seconds": 120,
   "local_agent": {
-    "app_version": "linux-vpn-openwrt@3.0.5",
-    "login_app_version": "linux-vpn-openwrt@3.0.5",
+    "app_version": "linux-vpn-gui@5.8.7+aarch64",
+    "login_app_version": "linux-vpn-gui@5.8.7+aarch64",
     "cache_dir": "/etc/protun/session",
     "settings": {
       "netshield_level": null,

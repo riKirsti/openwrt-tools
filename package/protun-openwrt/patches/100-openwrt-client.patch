@@ -4,7 +4,7 @@
  crate-type = ["rlib", "cdylib", "staticlib"]
  
  [features]
-+openwrt-client = ["local-agent", "muon/login", "tokio/net", "tokio/io-util", "dep:async-compat", "dep:hickory-proto", "dep:time"]
++openwrt-client = ["local-agent", "muon/login", "muon/http2", "tokio/net", "tokio/io-util", "dep:async-compat", "dep:hickory-proto", "dep:time"]
  default = ["local-agent", "uniffi"]
  uniffi = ["dep:uniffi"]
  bindgen = ["uniffi", "uniffi/cli"]
@@ -18,7 +18,7 @@
  serde = { version = "1", features = ["derive"] }
  serde_json = "1"
  thiserror = "2"
-@@ -86,6 +90,11 @@
+@@ -86,6 +90,14 @@
  path = "src/bin/uniffi-bindgen.rs"
  required-features = ["bindgen"]
  
@@ -26,6 +26,9 @@
 +name = "protun-openwrt"
 +path = "openwrt-client.rs"
 +required-features = ["openwrt-client"]
++
++[patch."sparse+https://rust-registry.proton.me/index/"]
++muon = { path = "vendor/muon" }
 +
  [lints.rust]
  unsafe_op_in_unsafe_fn = "deny"

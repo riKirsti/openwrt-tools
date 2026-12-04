@@ -1,0 +1,111 @@
+--- a/src/common/sdk.rs
++++ b/src/common/sdk.rs
+@@ -48,0 +49,5 @@
++    }
++
++    // The OpenWrt compatibility adapter keeps its local registration only.
++    pub(crate) fn reports_request_metadata(&self) -> bool {
++        self.name() != "protun-openwrt-account"
+--- a/src/common/header.rs
++++ b/src/common/header.rs
+@@ -124 +124,5 @@
+-        header.push_str(&join(sdks, ","));
++        header.push_str(&join(
++            sdks.into_iter()
++                .filter(|sdk| sdk.reports_request_metadata()),
++            ",",
++        ));
+--- a/src/sessions/session.rs
++++ b/src/sessions/session.rs
+@@ -399,0 +400 @@
++            Some(sdk) if !sdk.reports_request_metadata() => req,
+--- a/src/auth/login.rs
++++ b/src/auth/login.rs
+@@ -271,3 +271,2 @@
+-        let log_message = format!("sending TOTP request with code: {}", code);
+-
+-        Self::send_2fa_request(session, request_body, &log_message).await
++
++        Self::send_2fa_request(session, request_body, "sending TOTP request").await
+--- a/src/tls/upgrader.rs
++++ b/src/tls/upgrader.rs
+@@ -12,7 +12,7 @@
+ mod tls_upgrade {
+     use super::*;
+     use crate::common::Name;
+-    use crate::tls::alpn::Alpn;
++    use crate::tls::alpn::{Alpn, H2};
+     use crate::tls::certs::TlsCertDer;
+     use crate::tls::verifier::{ProtonApiVerifier, ProtonVerifierForHost};
+     use crate::{ErrorKind, InternalError, Result};
+@@ -104,16 +104,17 @@
+             &self,
+             sock: IO,
+             sni: &Name,
+-            alpn: &[Alpn],
++            _alpn: &[Alpn],
+         ) -> Result<(TlsStream<IO>, Option<Alpn>), InternalError> {
+             let verifier: Arc<ProtonVerifierForHost> = Arc::new(ProtonVerifierForHost::new(
+                 self.normal_routing,
+                 self.ver.clone(),
+             ));
+ 
+-            upgrade(sock, sni, alpn, |crypto| {
++            let alpn = &[H2];
++            let (stream, negotiated) = upgrade(sock, sni, alpn, |crypto| {
+                 let mut cfg = ClientConfig::builder_with_provider(crypto.into())
+-                    .with_safe_default_protocol_versions()
++                    .with_protocol_versions(&[&futures_rustls::rustls::version::TLS13])
+                     .map_err(ErrorKind::tls)?
+                     .dangerous()
+                     .with_custom_certificate_verifier(verifier)
+@@ -123,6 +124,10 @@
+ 
+                 Ok(cfg)
+             })
+-            .await
++            .await?;
++            if negotiated != Some(H2) {
++                return Err(ErrorKind::connect("Proton API did not negotiate HTTP/2").into());
++            }
++            Ok((stream, negotiated))
+         }
+     }
+--- a/src/transport/http/req.rs
++++ b/src/transport/http/req.rs
+@@ -420,5 +420,5 @@
+     /// Prevent the auth layer from creating an unauthenticated session for this
+     /// request when no session exists.
+-    pub(crate) fn no_unauth_session(self) -> Self {
++    pub fn no_unauth_session(self) -> Self {
+         Self {
+             no_unauth_session: true,
+--- a/src/transport/http/hyper/http2.rs
++++ b/src/transport/http/hyper/http2.rs
+@@ -132,5 +132,25 @@
+ 
+         trace!("HTTP/2 sender is ready, sending request");
+-        Ok(this.send_request(req).await?.collect().await?)
++        let is_client_config = req.uri().path() == "/vpn/v2/clientconfig";
++        let mut response = this.send_request(req).await?;
++        if !is_client_config {
++            return Ok(response.collect().await?);
++        }
++
++        // Keep the existing router metadata fetch's 1 MiB response bound.
++        use http_body::Body as _;
++        let mut bytes = Vec::new();
++        let mut body = std::pin::Pin::new(response.body_mut());
++        while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
++            if let Ok(data) = frame?.into_data() {
++                if data.len() > 1_048_576 - bytes.len() {
++                    return Err(crate::ErrorKind::send(
++                        proton_os_interface::error::SystemError::InvalidData,
++                    ).into());
++                }
++                bytes.extend_from_slice(&data);
++            }
++        }
++        Ok(response.map(|_| bytes))
+     }
+ }

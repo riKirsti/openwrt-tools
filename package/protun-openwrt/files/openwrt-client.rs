@@ -406,6 +406,13 @@ fn install_signals() -> io::Result<()> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--transport-metadata" {
+        if let Err(error) = account::transport_metadata() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).map(String::as_str)==Some("--account") {
         if let Err(e)=account::main(&args[2..],false){eprintln!("{e}");std::process::exit(1)}
         return;

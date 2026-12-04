@@ -6,7 +6,7 @@ mod account_io;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use protun_next::api::{cache::MemoryCache, keys::Identity};
 use muon::{
-    App, Environment, ProtonRequest, Session, SessionCredentials,
+    Environment, ProtonRequest, Session, SessionCredentials,
     auth::{Auth, LoginFlow},
     common::{Context, RetryPolicy, sdk::Sdk},
     store::Store,
@@ -1014,6 +1014,43 @@ async fn operate<C: Context>(api: &Api<C>, o: &Options, path: &Path) -> io::Resu
     Ok(())
 }
 
+fn account_sdk() -> io::Result<Sdk> {
+    Sdk::new("protun-openwrt-account", env!("CARGO_PKG_VERSION"))
+        .map_err(|_| failure("Invalid SDK identity"))
+}
+
+pub(super) fn transport_metadata() -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let sdk = account_sdk()?;
+            let client = muon::Client::builder(auth::vpn_app()?, Environment::new_prod())
+                .with_operating_system(account_io::from_environment()?, rand::rng())
+                .with_multi_thread_executor(auth::Executor)
+                .without_persistence::<()>()
+                .retry_policy(RetryPolicy::default().never())
+                .without_cookie_store()
+                .register_sdk(sdk.clone())
+                .build()
+                .map_err(|_| failure("Cannot initialize Proton transport metadata client"))?;
+            let session = client.new_session_without_credentials(()).await
+                .map_err(|_| failure("Cannot initialize public Proton request"))?;
+            let response = session
+                .send_with_sdk(muon::GET!("/vpn/v2/clientconfig").no_unauth_session(), &sdk)
+                .await
+                .map_err(|_| failure("Proton transport metadata request failed"))?;
+            if !response.status().is_success() {
+                return Err(failure("Proton transport metadata request was rejected"));
+            }
+            io::stdout().lock().write_all(response.body())
+        })
+        .await
+        .map_err(|_| failure("Proton transport metadata request timed out"))?
+    })
+}
+
 pub fn main(args: &[String], revoke_alias: bool) -> io::Result<()> {
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         println!(
@@ -1122,11 +1159,8 @@ pub fn main(args: &[String], revoke_alias: bool) -> io::Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let app = App::new("linux-vpn-gui@5.8.7+aarch64")
-            .map_err(|_| failure("Invalid Proton app identity"))?
-            .with_user_agent("ProtonVPN/5.8.7 (Linux; ubuntu/24.04)");
-        let sdk = Sdk::new("protun-openwrt-account", env!("CARGO_PKG_VERSION"))
-            .map_err(|_| failure("Invalid SDK identity"))?;
+        let app = auth::vpn_app()?;
+        let sdk = account_sdk()?;
         let mut headers = vec![("Accept".to_owned(), "application/json".to_owned())];
         let verification_token = o.text("hv-token");
         if !verification_token.is_empty() {
@@ -1179,7 +1213,7 @@ pub fn main(args: &[String], revoke_alias: bool) -> io::Result<()> {
                     } else if !o.text("fixture-totp").is_empty() {
                         o.text("fixture-totp").into()
                     } else {
-                        auth::prompt("2FA Code: ", true)?
+                        auth::prompt_secret_async("2FA Code: ").await?
                     };
                     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
                         auth::erase(&mut code);
