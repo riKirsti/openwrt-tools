@@ -549,6 +549,62 @@ fn read_login_input(input: impl Read) -> io::Result<LoginInput> {
     Ok(login)
 }
 
+fn report_login_state(job: &Path, state: &str) -> io::Result<()> {
+    let temporary = job.join("state.client");
+    fs::write(&temporary, state)?;
+    fs::rename(temporary, job.join("state"))
+}
+
+async fn complete_web_mfa<C: Context>(session: Session<C>, job: &Path) -> io::Result<Session<C>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let code_file = job.join("code");
+    let mut state = "mfa_required";
+    loop {
+        report_login_state(job, state)?;
+        let mut code = loop {
+            if tokio::time::Instant::now() >= deadline {
+                report_login_state(job, "expired")?;
+                return Err(failure("Proton sign-in expired"));
+            }
+            match fs::read_to_string(&code_file) {
+                Ok(code) => {
+                    fs::remove_file(&code_file)?;
+                    break code;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        if code.len() != 6 || !code.bytes().all(|digit| digit.is_ascii_digit()) {
+            auth::erase(&mut code);
+            state = "mfa_rejected";
+            continue;
+        }
+        let result = tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + Duration::from_secs(30)),
+            session.auth().from_totp(&code),
+        )
+        .await;
+        auth::erase(&mut code);
+        state = match result {
+            Ok(Ok(session)) => return Ok(session),
+            Ok(Err(error)) => match error.http_code().map(|status| status.as_u16()) {
+                Some(400 | 422) => "mfa_rejected",
+                Some(401 | 403) => "expired",
+                Some(429) => "rate_limited",
+                _ => "mfa_unavailable",
+            },
+            Err(_) => "mfa_unavailable",
+        };
+        if matches!(state, "expired" | "rate_limited") {
+            report_login_state(job, state)?;
+            return Err(failure("Proton MFA could not continue"));
+        }
+    }
+}
+
 fn stdin_password() -> io::Result<String> {
     let mut value = String::new();
     io::stdin().take(4099).read_to_string(&mut value)?;
@@ -1122,6 +1178,11 @@ pub fn main(args: &[String], revoke_alias: bool) -> io::Result<()> {
     } else {
         None
     };
+    let web_job = if login.is_some() {
+        std::env::var_os("PROTON_LOGIN_JOB_DIR").map(PathBuf::from)
+    } else {
+        None
+    };
     if o.text("username").is_empty() {
         if o.flag("non-interactive") {
             return Err(failure("PROTON_REAUTH_REQUIRED: account identity missing"));
@@ -1186,7 +1247,13 @@ pub fn main(args: &[String], revoke_alias: bool) -> io::Result<()> {
             let session = client
                 .new_session_without_credentials(())
                 .await
-                .map_err(|_| failure("Cannot initialize Proton login"))?;
+                .map_err(|_| failure("Cannot initialize Proton login"));
+            if session.is_err() {
+                if let Some(job) = &web_job {
+                    report_login_state(job, "unavailable")?;
+                }
+            }
+            let session = session?;
             let mut password = if let Some(input) = login.as_mut() {
                 std::mem::take(&mut input.password)
             } else if o.flag("password-stdin") {
@@ -1202,29 +1269,50 @@ pub fn main(args: &[String], revoke_alias: bool) -> io::Result<()> {
             )
             .await;
             auth::erase(&mut password);
+            if flow.is_err() {
+                if let Some(job) = &web_job {
+                    report_login_state(job, "unavailable")?;
+                }
+            }
             match flow.map_err(|_| failure("Proton login timed out"))? {
                 LoginFlow::Ok(session, _) => session,
                 LoginFlow::TwoFactor(flow, _) => {
                     if !flow.has_totp() {
+                        if let Some(job) = &web_job {
+                            report_login_state(job, "unsupported_mfa")?;
+                        }
                         return Err(failure("Unsupported two-factor method; account remains unauthorized"));
                     }
-                    let mut code = if let Some(input) = login.as_mut() {
-                        std::mem::take(&mut input.mfa)
-                    } else if !o.text("fixture-totp").is_empty() {
-                        o.text("fixture-totp").into()
+                    if let Some(job) = &web_job {
+                        complete_web_mfa(session, job).await?
                     } else {
-                        auth::prompt_secret_async("2FA Code: ").await?
-                    };
-                    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                        let mut code = if let Some(input) = login.as_mut() {
+                            std::mem::take(&mut input.mfa)
+                        } else if !o.text("fixture-totp").is_empty() {
+                            o.text("fixture-totp").into()
+                        } else {
+                            auth::prompt_secret_async("2FA Code: ").await?
+                        };
+                        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                            auth::erase(&mut code);
+                            return Err(failure("Six digit TOTP required"));
+                        }
+                        let result = tokio::time::timeout(Duration::from_secs(60), flow.totp(&code)).await;
                         auth::erase(&mut code);
-                        return Err(failure("Six digit TOTP required"));
+                        result.map_err(|_| failure("Two-factor login timed out"))?
+                            .map_err(|_| failure("Two-factor authentication failed"))?
                     }
-                    let result = tokio::time::timeout(Duration::from_secs(60), flow.totp(&code)).await;
-                    auth::erase(&mut code);
-                    result.map_err(|_| failure("Two-factor login timed out"))?
-                        .map_err(|_| failure("Two-factor authentication failed"))?
                 }
-                LoginFlow::Failed { .. } => {
+                LoginFlow::Failed { reason, .. } => {
+                    if let Some(job) = &web_job {
+                        let error = muon::Error::from(reason);
+                        let state = match error.http_code().map(|status| status.as_u16()) {
+                            Some(400 | 401 | 422) => "credentials_rejected",
+                            Some(429) => "rate_limited",
+                            _ => "unavailable",
+                        };
+                        report_login_state(job, state)?;
+                    }
                     return Err(failure("Proton authentication failed; check credentials and account verification requirements"));
                 }
             }
