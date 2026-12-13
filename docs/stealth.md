@@ -220,9 +220,9 @@ server and router can use it.
 
 ## Upstream references
 
-- [Protocol enum](https://github.com/ProtonVPN/protun/blob/v3.0.5/src/api/state.rs).
-- [Connection modes, candidate peers and session-fork API](https://github.com/ProtonVPN/protun/blob/v3.0.5/src/api/connection.rs).
-- [Unix TUN/socket-protection API](https://github.com/ProtonVPN/protun/blob/v3.0.5/src/api/connection_unix.rs).
-- [All Local Agent settings](https://github.com/ProtonVPN/protun/blob/v3.0.5/src/api/local_agent.rs).
-- [Real-connection upstream tests](https://github.com/ProtonVPN/protun/blob/v3.0.5/src/api/tests/real_connection_tests.rs).
+- [Protocol enum](https://github.com/ProtonVPN/protun/blob/v4.0.1/src/api/state.rs).
+- [Connection modes, candidate peers and session-fork API](https://github.com/ProtonVPN/protun/blob/v4.0.1/src/api/connection.rs).
+- [Unix TUN/socket-protection API](https://github.com/ProtonVPN/protun/blob/v4.0.1/src/api/connection_unix.rs).
+- [All Local Agent settings](https://github.com/ProtonVPN/protun/blob/v4.0.1/src/api/local_agent.rs).
+- [Real-connection upstream tests](https://github.com/ProtonVPN/protun/blob/v4.0.1/src/api/tests/real_connection_tests.rs).
 - [Proton protocol-codebase announcement](https://protonvpn.com/blog/introducing-proton-protocols).
