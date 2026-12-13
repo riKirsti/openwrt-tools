@@ -24,7 +24,7 @@ class UpdateTests(unittest.TestCase):
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
         workflow = (self.root / updater.WORKFLOW).read_text(encoding="utf-8")
-        self.sdk = updater.match_one(r"^\s+SDK_ARCH: ([a-z0-9_-]+)-" + updater.VERSION + "$", workflow)
+        self.sdk = updater.match_one(r"^SDK_ARCH=([a-z0-9_-]+)-" + updater.VERSION + "$", workflow)
         self.current_sdk = self.sdk.group(2)
         major, minor, micro = updater.version(self.current_sdk)
         self.next_sdk = f"{major}.{minor}.{micro + 1}"
@@ -70,7 +70,7 @@ class UpdateTests(unittest.TestCase):
                 revision = int(updater.match_one(r"^PKG_RELEASE:=(\d+)$", text).group(1))
                 expected = text.replace(f"PKG_RELEASE:={revision}\n", f"PKG_RELEASE:={revision + 1}\n")
                 self.assertEqual((self.root / path).read_text(encoding="utf-8"), expected)
-        self.assertIn(f"SDK_ARCH: {self.sdk.group(1)}-{self.next_sdk}",
+        self.assertIn(f"SDK_ARCH={self.sdk.group(1)}-{self.next_sdk}",
                       (self.root / updater.WORKFLOW).read_text(encoding="utf-8"))
         self.updated_source.assert_not_called()
 
@@ -154,7 +154,8 @@ class UpdateTests(unittest.TestCase):
                 other_path = self.root / "package" / other / "Makefile"
                 other_before = other_path.read_bytes()
                 (path.parent / "files").mkdir(exist_ok=True)
-                updater.update(self.root, replay=name)
+                updater.update(self.root, replay=name, model_key="unused")
+                self.assertEqual(self.updated_source.call_args.args[6], "")
                 self.assertEqual(self.updated_source.call_args.args[5], self.commits[updater.PROJECTS[name]["repository"]])
                 self.assertEqual(other_path.read_bytes(), other_before)
         self.latest_tag.assert_not_called()
@@ -186,15 +187,60 @@ class UpdateTests(unittest.TestCase):
         recipe = package / "Makefile"
         original = recipe.read_text(encoding="utf-8")
         updates = [("rustls@0.23.45", "0.23.46")]
-        updater.refresh_tailscale_lock(self.root, "cargo", updates)
+        updater.refresh_lock(self.root, "cargo", updates)
         digest = updater.match_one(r"^PKG_HASH:=([a-f0-9]{64})$", original).group(1)
         self.assertEqual(self.updated_source.call_args.kwargs,
                          {"lock_updates": updates, "expected_digest": digest})
         number = updater.match_one(r"^PKG_RELEASE:=(\d+)$", original).group(1)
         expected = original.replace(f"PKG_RELEASE:={number}\n", f"PKG_RELEASE:={int(number) + 1}\n")
         self.assertEqual(recipe.read_text(encoding="utf-8"), expected)
-        updater.refresh_tailscale_lock(self.root, "cargo", updates)
+        updater.refresh_lock(self.root, "cargo", updates)
         self.assertEqual(recipe.read_text(encoding="utf-8"), expected)
+
+    def test_registry_scan_checks_yanks_hashes_and_completeness(self):
+        package = {"name": "demo", "source": "registry+https://github.com/rust-lang/crates.io-index",
+                   "version": "1.0.0", "checksum": "abc"}
+        lock = {"package": [package, {"name": "local"}]}
+        record = self.root / "index.crates.io-fixture/.cache/de/mo/demo"
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            updater.withdrawn(lock, self.root)
+        record.parent.mkdir(parents=True)
+        record.write_bytes(b'header\0{"name":"demo","vers":"1.0.0","cksum":"abc","yanked":true}\0')
+        self.assertEqual(updater.withdrawn(lock, self.root), ["demo@1.0.0"])
+        record.write_bytes(record.read_bytes().replace(b"true", b"false"))
+        self.assertEqual(updater.withdrawn(lock, self.root), [])
+        package["checksum"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            updater.withdrawn(lock, self.root)
+
+    def test_no_release_lock_repairs_are_idempotent_and_do_not_use_inference(self):
+        folder = self.root / "package/protun-openwrt"
+        lock = folder / "files/Cargo.lock"
+        lock.parent.mkdir()
+        lock.write_bytes(b"old lock\n")
+        updater.update(self.root, lane="standard", model_key="unused", verify_current=True)
+        self.assertEqual(lock.read_bytes(), b"new lock\n")
+        self.assertTrue(self.updated_source.call_args.kwargs["check_withdrawn"])
+        self.assertNotIn("unused", self.updated_source.call_args.args)
+        before = self.snapshot()
+        self.assertEqual(updater.update(self.root, lane="standard", verify_current=True), [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_muon_integrity_is_checked_before_unpacking(self):
+        with patch.object(updater, "fetch", return_value=b"not the pinned crate"):
+            with self.assertRaisesRegex(ValueError, "Muon archive checksum"):
+                updater.prepare_muon(self.root / "package/protun-openwrt", self.root)
+
+    def test_protun_lock_refresh_is_targeted(self):
+        package = self.root / "package/protun-openwrt"
+        (package / "files").mkdir()
+        lock = package / "files/Cargo.lock"
+        lock.write_bytes(b"baseline")
+        updates = [("cookie@0.18.2", "0.18.4")]
+        updater.refresh_lock(self.root, "cargo", updates, "protun-openwrt")
+        self.assertEqual(self.updated_source.call_args.args[1], "protun-openwrt")
+        self.assertEqual(self.updated_source.call_args.kwargs["lock_updates"], updates)
+        self.assertEqual(lock.read_bytes(), b"new lock\n")
 
     def test_retargeted_pinned_release_is_rejected(self):
         before = self.snapshot()
@@ -220,6 +266,16 @@ class AdapterScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside"):
             agent.changes(baseline, {source: b"upstream"})
 
+    def test_account_identity_and_regression_fixtures_are_protected(self):
+        import adapt_protunnext as agent
+
+        account = agent.ADAPTER / "openwrt-account.rs"
+        before = {account: b"client.register_sdk(sdk).send_with_sdk(req, sdk)"}
+        with self.assertRaisesRegex(ValueError, "SDK"):
+            agent.changes(before, {account: b"client.send(req)"})
+        for name in ("openwrt-account-tests.rs", "openwrt-event-tests.rs"):
+            self.assertNotIn(agent.ADAPTER / name, agent.EDITABLE)
+
     def test_tailscale_adaptation_reads_pinned_context_but_preserves_recipe(self):
         import adapt_protunnext as agent
 
@@ -235,7 +291,13 @@ class AdapterScopeTests(unittest.TestCase):
                 (root / path).write_text("baseline", encoding="utf-8")
             editable_path = Path("package/tailscale-rs/files/stage-header.py")
 
-            def suggest(key, prompt, workspace, editable):
+            def suggest(key, prompt, workspace, editable, model=None):
+                if model:
+                    self.assertEqual(model, agent.REVIEWER)
+                    self.assertEqual(editable, ["verdict.txt"])
+                    self.assertIn("update", (workspace / "candidate.diff").read_text())
+                    (workspace / "verdict.txt").write_text("accept")
+                    return
                 self.assertIn("tailscale-rs", prompt)
                 self.assertEqual((workspace / "release/CHANGELOG.md").read_text(encoding="utf-8"), "New C option")
                 self.assertEqual((workspace / "AGENTS.md").read_text(encoding="utf-8"), "Verify pinned claims")

@@ -7,19 +7,19 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-MANIFEST = Path(__file__).resolve().parents[1] / "opencode/package.json"
+MANIFEST = Path(__file__).resolve().parents[2] / "tools/opencode/package.json"
 MODEL = json.loads(MANIFEST.read_text(encoding="utf-8"))["config"]["model"]
 
 
-def configuration(editable):
+def configuration(editable, model=MODEL):
     def rule(action, resource, effect):
         return {"action": action, "resource": resource, "effect": effect}
 
     return {
         "$schema": "https://opencode.ai/config.json",
-        "model": MODEL,
-        "agents": {"title": {"model": MODEL}, "summary": {"model": MODEL},
-                   "compaction": {"model": MODEL}},
+        "model": model,
+        "agents": {"title": {"model": model}, "summary": {"model": model},
+                   "compaction": {"model": model}},
         "update": "disable",
         "share": "disabled",
         "permissions": [
@@ -55,9 +55,9 @@ def completed_session(output):
     return sessions.pop()
 
 
-def verify_models(output, session):
+def verify_models(output, session, selected=MODEL):
     exported = json.loads(output)
-    provider, model = MODEL.split("/")
+    provider, model = selected.split("/")
     if exported["info"]["id"] != session:
         raise ValueError("Unexpected OpenCode session export")
     assistants = [message for message in exported["messages"] if message["type"] == "assistant"]
@@ -71,14 +71,14 @@ def verify_models(output, session):
             raise ValueError("OpenCode session contained an unsuccessful assistant turn")
 
 
-def run(key, prompt, work, editable):
+def run(key, prompt, work, editable, model=MODEL):
     config_path = work / "opencode.json"
     if (work / "opencode.jsonc").exists():
         raise ValueError("Unexpected project OpenCode configuration")
     executable = os.environ.get("OPENCODE_CLI", "opencode")
     with TemporaryDirectory(prefix="opencode-ci-") as folder, config_path.open("x", encoding="utf-8") as config:
         try:
-            json.dump(configuration(editable), config)
+            json.dump(configuration(editable, model), config)
             config.close()
             child = {name: os.environ[name] for name in
                      ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "CI", "LANG")
@@ -91,17 +91,18 @@ def run(key, prompt, work, editable):
                           "encoding": "utf-8", "check": False}
             execution = subprocess.run(
                 [executable, "run", "--standalone", "--format", "json", "--agent", "build",
-                 "--model", MODEL, "--", prompt],
-                env={**child, "OPENCODE_API_KEY": key}, stdin=subprocess.DEVNULL, **invocation)
+                 "--model", model, "--", prompt],
+                timeout=1800, env={**child, "OPENCODE_API_KEY": key}, stdin=subprocess.DEVNULL, **invocation)
             session = completed_session(execution.stdout)
             if execution.returncode:
                 raise ValueError("OpenCode inference exited unsuccessfully")
             print("OpenCode inference completed; verifying the session export.", flush=True)
             exported = subprocess.run(
                 [executable, "session", "export", "--standalone", "--sanitize", session],
-                env=child, stdin=subprocess.DEVNULL, **invocation)
+                timeout=120, env=child, stdin=subprocess.DEVNULL, **invocation)
             if exported.returncode:
                 raise ValueError("OpenCode could not export the private session")
-            verify_models(exported.stdout, session)
+            verify_models(exported.stdout, session, model)
+            print(f"Verified {model} session.", flush=True)
         finally:
             config_path.unlink()

@@ -8,6 +8,6 @@ updates:
       actions:
         patterns: ["*"]
   - package-ecosystem: npm
-    directory: /.github/opencode
+    directory: /tools/opencode
     schedule:
       interval: weekly

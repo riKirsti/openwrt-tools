@@ -242,28 +242,7 @@ fn run(config: Config, private_key: Option<WgClientPrivateKey>, probe: bool) -> 
             *callback_state.lock().unwrap() = Some(state);
             let _ = sender.try_send(());
         }),
-        Box::new(move |event: Event| {
-            if let Event::LocalAgentError { error } = event {
-                match error {
-                    ErrorEvent::ForkSelectorNeeded => {
-                        callback_events.need_login.store(true, Ordering::Relaxed)
-                    }
-                    ErrorEvent::ApiError {
-                        refresh_token_invalid: true,
-                        ..
-                    } => callback_events.need_login.store(true, Ordering::Relaxed),
-                    ErrorEvent::CertificateRefreshFatalError => {
-                        callback_events.fatal.store(true, Ordering::Relaxed)
-                    }
-                    ErrorEvent::LocalAgentSettingPolicyRefused { .. } => callback_events
-                        .policy_refused
-                        .store(true, Ordering::Relaxed),
-                    ErrorEvent::ApiError { .. } => {
-                        callback_events.api_failed.store(true, Ordering::Relaxed)
-                    }
-                }
-            }
-        }),
+        Box::new(move |event: Event| callback_events.receive(event)),
         Some(Box::new(move |fd| protect(fd, &uplink, mark))),
         cache,
     );
@@ -380,6 +359,28 @@ struct AgentEvents {
     policy_refused: AtomicBool,
     api_failed: AtomicBool,
 }
+
+impl AgentEvents {
+    fn receive(&self, event: Event) {
+        if let Event::LocalAgentError { error } = event {
+            // An API error can precede a separate request for a one-use selector.
+            match error {
+                ErrorEvent::ForkSelectorNeeded => self.need_login.store(true, Ordering::Relaxed),
+                ErrorEvent::CertificateRefreshFatalError => {
+                    self.fatal.store(true, Ordering::Relaxed)
+                }
+                ErrorEvent::LocalAgentSettingPolicyRefused { .. } => {
+                    self.policy_refused.store(true, Ordering::Relaxed)
+                }
+                ErrorEvent::ApiError { .. } => self.api_failed.store(true, Ordering::Relaxed),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "openwrt-event-tests.rs"]
+mod event_tests;
 
 fn install_signals() -> io::Result<()> {
     unsafe {

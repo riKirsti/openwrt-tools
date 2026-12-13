@@ -20,7 +20,7 @@ from adapt_protunnext import adapt
 
 
 VERSION = r"(\d+\.\d+\.\d+)"
-WORKFLOW = Path(".github/workflows/sdk-build.yml")
+WORKFLOW = Path(".github/scripts/sdk.env")
 PROTUNNEXT = "riKirsti/ProtunNext"
 COMMIT = r"[0-9a-f]{40}"
 
@@ -123,8 +123,78 @@ def manifest_version(source, path):
     return value
 
 
+def withdrawn(lock, index):
+    """Inspect the crates.io sparse index Cargo resolved for this lockfile."""
+    pending = {(p["name"], p["version"]): p["checksum"] for p in lock["package"]
+               if p.get("source") == "registry+https://github.com/rust-lang/crates.io-index"}
+    affected = []
+    for cache in index.glob("index.crates.io-*/.cache"):
+        for name, release in list(pending):
+            key = name.lower()
+            prefix = (key[:2] + "/" + key[2:4] if len(key) >= 4
+                      else "3/" + key[0] if len(key) == 3 else str(len(key)))
+            record = cache / prefix / key
+            if not record.is_file():
+                continue
+            for part in record.read_bytes().split(b"\0"):
+                if not part.startswith(b"{"):
+                    continue
+                row = json.loads(part)
+                if (row["name"], row["vers"]) != (name, release):
+                    continue
+                if row["cksum"] != pending.pop((name, release)):
+                    raise ValueError(f"Registry checksum mismatch for {name}")
+                if row["yanked"]:
+                    affected.append(f"{name}@{release}")
+                break
+    if pending:
+        raise ValueError(f"Incomplete crates.io index for {len(pending)} locked dependencies")
+    return sorted(affected)
+
+
+def repair_lock(cargo, source):
+    index = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/index"
+
+    def scan():
+        subprocess.run([cargo, "fetch", "--locked"], cwd=source, check=True, timeout=480,
+                       stdout=subprocess.DEVNULL)
+        return withdrawn(tomllib.loads((source / "Cargo.lock").read_text(encoding="utf-8")), index)
+
+    if affected := scan():
+        print("Refreshing withdrawn releases: " + ", ".join(affected), flush=True)
+        command = [cargo, "update"]
+        for spec in affected:
+            command.extend(["-p", spec])
+        subprocess.run(command, cwd=source, check=True, timeout=300)
+        if scan():
+            raise ValueError("Resolved lock still contains withdrawn releases")
+
+
+def prepare_muon(package, source):
+    """Match the verified crate and patch used by TOOLS_EXTRA_PREPARE."""
+    recipe = (package / "Makefile").read_text(encoding="utf-8")
+    release = match_one(r"^MUON_VERSION:=" + VERSION + "$", recipe).group(1)
+    digest = match_one(r"^\s+HASH:=([0-9a-f]{64})$", recipe).group(1)
+    data = fetch(f"https://rust-registry.proton.me/downloads/muon@{release}.crate")
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("Muon archive checksum mismatch")
+    vendor = source / "vendor"
+    if vendor.is_symlink():
+        raise ValueError("Unexpected vendor symlink")
+    vendor.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=vendor) as tmp:
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            archive.extractall(tmp, filter="data")
+        crate, = Path(tmp).iterdir()
+        if crate.is_symlink() or manifest_version(crate, "Cargo.toml") != release:
+            raise ValueError("Unexpected Muon crate")
+        crate.rename(vendor / "muon")
+    subprocess.run(["git", "apply", "--unidiff-zero", str(package / "files/muon-account-sdk.patch")],
+                   cwd=vendor / "muon", check=True)
+
+
 def updated_source(root, name, tag, cargo, rust_version, revision, model_key="", *,
-                   lock_updates=(), expected_digest=None):
+                   lock_updates=(), expected_digest=None, check_withdrawn=False):
     project = PROJECTS[name]
     release = tag.removeprefix("v")
     url = f"https://codeload.github.com/{project['repository']}/tar.gz/{revision}"
@@ -148,9 +218,23 @@ def updated_source(root, name, tag, cargo, rust_version, revision, model_key="",
         for patch in sorted((root / "package" / name / "patches").glob("*.patch")):
             subprocess.run(["git", "apply", "--check", str(patch)], cwd=source, check=True)
             subprocess.run(["git", "apply", str(patch)], cwd=source, check=True)
+        prior = None
+        if model_key and not expected_digest:
+            recipe = (root / "package" / name / "Makefile").read_text(encoding="utf-8")
+            old = match_one(r"^PKG_SOURCE_COMMIT:=(" + COMMIT + ")$", recipe).group(1)
+            old_hash = match_one(r"^PKG_HASH:=([0-9a-f]{64})$", recipe).group(1)
+            history = fetch(f"https://codeload.github.com/{project['repository']}/tar.gz/{old}")
+            if hashlib.sha256(history).hexdigest() != old_hash:
+                raise ValueError("Previous release archive checksum mismatch")
+            with tarfile.open(fileobj=io.BytesIO(history)) as prior_tar:
+                prior_tar.extractall(work / "prior", filter="data")
+            prior = work / "prior" / f"{archive_name}-{old}"
+            if not prior.is_dir():
+                raise ValueError("Missing previous source tree")
         edits = {}
         if name == "protun-openwrt":
-            edits = adapt(root, source, tag, revision, model_key)
+            prepare_muon(root / "package" / name, source)
+            edits = adapt(root, source, tag, revision, model_key, prior=prior)
             for client_source in (root / "package/protun-openwrt/files").glob("openwrt-*.rs"):
                 relative = client_source.relative_to(root)
                 if relative in edits:
@@ -158,17 +242,19 @@ def updated_source(root, name, tag, cargo, rust_version, revision, model_key="",
                 else:
                     shutil.copyfile(client_source, source / client_source.name)
         else:
-            edits = adapt(root, source, tag, revision, model_key, package=name)
+            edits = adapt(root, source, tag, revision, model_key, package=name, prior=prior)
         build_source = (source / project["manifest"]).parent
-        if name != "protun-openwrt":
+        if name != "protun-openwrt" or expected_digest:
             shutil.copyfile(root / "package" / name / "files/Cargo.lock", build_source / "Cargo.lock")
         # Retain existing dependencies wherever the new manifest permits them.
         if lock_updates:
             for dependency, precise in lock_updates:
                 subprocess.run([cargo, "update", "-p", dependency, "--precise", precise],
                                cwd=build_source, check=True)
-        else:
+        elif not expected_digest:
             subprocess.run([cargo, "update", "--workspace"], cwd=build_source, check=True)
+        if check_withdrawn:
+            repair_lock(cargo, build_source)
         features = ["--features", ",".join(project["features"])] if project["features"] else []
         if name == "protun-openwrt":
             features.insert(0, "--no-default-features")
@@ -206,7 +292,7 @@ def updated_source(root, name, tag, cargo, rust_version, revision, model_key="",
     return digest, lock, edits
 
 
-def update(root, cargo="cargo", model_key="", replay="", lane=""):
+def update(root, cargo="cargo", model_key="", replay="", lane="", verify_current=False):
     root = root.resolve()
     workflow = (root / WORKFLOW).read_text(encoding="utf-8")
     recipes = {path.parent.name for path in root.glob("package/*/Makefile")}
@@ -217,9 +303,9 @@ def update(root, cargo="cargo", model_key="", replay="", lane=""):
             f"missing recipes={sorted(expected - recipes)}, "
             f"unconfigured recipes={sorted(recipes - expected)}"
         )
-    sdk = match_one(r"^\s+SDK_ARCH: ([a-z0-9_-]+)-" + VERSION + "$", workflow)
+    sdk = match_one(r"^SDK_ARCH=([a-z0-9_-]+)-" + VERSION + "$", workflow)
     architecture, current_openwrt = sdk.group(1), sdk.group(2)
-    rust_version = match_one(r"^\s+RUST_VERSION: " + VERSION + "$", workflow).group(1)
+    rust_version = match_one(r"^RUST_VERSION=" + VERSION + "$", workflow).group(1)
     new_openwrt = current_openwrt if replay or lane == "tailscale" else latest_openwrt(current_openwrt)
     sdk_changed = version(new_openwrt) > version(current_openwrt)
     if sdk_changed and not sdk_available(architecture, new_openwrt):
@@ -246,14 +332,33 @@ def update(root, cargo="cargo", model_key="", replay="", lane=""):
         resolved = release_commit(project["repository"], tag) if update_package and not replay else pinned
         if version(release) == version(current) and resolved != pinned:
             raise ValueError(f"Published {project['repository']} tag {tag} changed commit")
+        if update_package and version(release) < version(current):
+            raise ValueError(f"Upstream stable release regressed for {name}")
+        if verify_current and update_package and not replay and version(release) == version(current):
+            digest = match_one(r"^PKG_HASH:=([0-9a-f]{64})$", makefile).group(1)
+            _, checked, _ = updated_source(root, name, tag, cargo, rust_version, pinned,
+                                           expected_digest=digest, check_withdrawn=True)
+            lock_path = make_path.parent / "files/Cargo.lock"
+            if checked.replace(b"\r\n", b"\n") != (root / lock_path).read_bytes().replace(b"\r\n", b"\n"):
+                changes[lock_path] = checked
+                makefile = re.sub(r"^PKG_RELEASE:=\d+$", f"PKG_RELEASE:={revision + 1}", makefile, flags=re.MULTILINE)
+                summary.append(f"{name} refreshed withdrawn dependencies")
+            print(f"Verified {name} source, patches and locked ARM64 graph")
         if replay or version(release) > version(current):
+            if os.getenv("GITHUB_ACTIONS") == "true" and verify_current and not replay and not model_key:
+                raise ValueError("Missing credentials for independent package review")
             expected_url = f"https://codeload.github.com/{project['repository']}/tar.gz/{resolved}"
             source_url = match_one(r"^PKG_SOURCE_URL:=(https://[^\s?]+)$", makefile).group(1)
             source_file = match_one(r"^PKG_SOURCE_URL_FILE:=(\S+)$", makefile).group(1)
             configured_url = f"{source_url}/{source_file}".replace("$(PKG_SOURCE_COMMIT)", resolved)
             if configured_url != expected_url:
                 raise ValueError(f"Release tag does not match {name}'s source URL: {tag}")
-            digest, lock, edits = updated_source(root, name, tag, cargo, rust_version, resolved, model_key)
+            digest, lock, edits = updated_source(
+                root, name, tag, cargo, rust_version, resolved, "" if replay else model_key,
+                expected_digest=match_one(r"^PKG_HASH:=([0-9a-f]{64})$", makefile).group(1) if replay else None,
+                check_withdrawn=verify_current and not replay)
+            if replay and edits:
+                raise ValueError("Pinned replay cannot change adapter sources")
             if replay and digest != match_one(r"^PKG_HASH:=([0-9a-f]{64})$", makefile).group(1):
                 raise ValueError(f"Pinned replay source checksum changed: {name}")
             changes.update(edits)
@@ -280,15 +385,15 @@ def update(root, cargo="cargo", model_key="", replay="", lane=""):
     return summary
 
 
-def refresh_tailscale_lock(root, cargo, dependencies):
-    package = "tailscale-rs"
+def refresh_lock(root, cargo, dependencies, package="tailscale-rs"):
+    root = root.resolve()
     recipe = root / "package" / package / "Makefile"
     text = recipe.read_text(encoding="utf-8")
     release = match_one(r"^PKG_VERSION:=" + VERSION + "$", text).group(1)
     revision = match_one(r"^PKG_SOURCE_COMMIT:=(" + COMMIT + ")$", text).group(1)
     digest = match_one(r"^PKG_HASH:=([0-9a-f]{64})$", text).group(1)
     workflow = (root / WORKFLOW).read_text(encoding="utf-8")
-    rust = match_one(r"^\s+RUST_VERSION: " + VERSION + "$", workflow).group(1)
+    rust = match_one(r"^RUST_VERSION=" + VERSION + "$", workflow).group(1)
     _, updated, _ = updated_source(root, package, f"v{release}", cargo, rust, revision,
                                   lock_updates=dependencies, expected_digest=digest)
     lock = recipe.parent / "files/Cargo.lock"
@@ -314,10 +419,14 @@ if __name__ == "__main__":
     parser.add_argument("--replay", choices=sorted(PROJECTS), default="")
     parser.add_argument("--lane", choices=("standard", "tailscale"), default="")
     parser.add_argument("--refresh-tailscale-lock", action="append", type=lock_update)
+    parser.add_argument("--refresh-protun-lock", action="append", type=lock_update)
     args = parser.parse_args()
-    if args.refresh_tailscale_lock:
+    if args.refresh_tailscale_lock or args.refresh_protun_lock:
         if args.lane or args.replay:
             parser.error("a lockfile refresh cannot be combined with a release check")
-        refresh_tailscale_lock(args.root, args.cargo, args.refresh_tailscale_lock)
+        if args.refresh_tailscale_lock and args.refresh_protun_lock:
+            parser.error("refresh one workspace at a time")
+        refresh_lock(args.root, args.cargo, args.refresh_tailscale_lock or args.refresh_protun_lock,
+                     "protun-openwrt" if args.refresh_protun_lock else "tailscale-rs")
     else:
-        update(args.root, args.cargo, os.environ.pop("OPENCODE_API_KEY", ""), args.replay, args.lane)
+        update(args.root, args.cargo, os.environ.pop("OPENCODE_API_KEY", ""), args.replay, args.lane, verify_current=True)
