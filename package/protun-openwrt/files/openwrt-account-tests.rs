@@ -153,6 +153,52 @@ fn duration_boundaries_match_legacy_contract() {
         assert!(minutes(raw).is_err(), "{raw}")
     }
 }
+
+#[test]
+fn staged_writes_preserve_unowned_files_and_recover_after_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output");
+    let stage = dir.path().join("stage");
+    assert!(publish_file(&path, &path, b"new").is_err());
+    assert!(!path.exists());
+    fs::write(&path, b"original").unwrap();
+    for length in [0, 1, 4096] {
+        let content = vec![7; length];
+        fs::write(&stage, &content).unwrap();
+        assert!(publish_file(&path, &stage, b"new").is_err());
+        assert_eq!(fs::read(&stage).unwrap(), content);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
+    fs::remove_file(&stage).unwrap();
+    std::os::unix::fs::symlink(&path, &stage).unwrap();
+    assert!(publish_file(&path, &stage, b"new").is_err());
+    assert_eq!(fs::read_link(&stage).unwrap(), path);
+    fs::remove_file(&stage).unwrap();
+    assert!(publish_file(dir.path(), &stage, b"new").is_err());
+    assert!(!stage.exists());
+    publish_file(&path, &stage, b"new").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    assert!(!stage.exists());
+}
+
+#[test]
+fn equivalent_certificate_durations_preserve_whole_minutes() {
+    for days in 1..=366 {
+        let expected = (days <= 365).then_some(days * 1440);
+        for raw in [
+            format!("{days}d"),
+            format!("{}h", days * 24),
+            format!("{}m", days * 1440),
+            format!("{}s", days * 86400),
+        ] {
+            assert_eq!(minutes(&raw).ok(), expected);
+            if !raw.ends_with('d') {
+                assert!(minutes(&format!("{raw}1ns")).is_err());
+            }
+        }
+    }
+}
+
 #[test]
 fn fixture_endpoints_cannot_redirect_real_api_requests() {
     assert!(matches!(
