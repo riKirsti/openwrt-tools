@@ -11,7 +11,7 @@ PACKAGES = ("protun-openwrt", "tailscale-rs")
 UPSTREAM_PATHS = {SDK, *(f"package/{name}/{file}" for name in PACKAGES
                         for file in ("Makefile", "files/Cargo.lock")),
                   *(f"package/protun-openwrt/files/openwrt-{name}.rs"
-                    for name in ("client", "config", "cache", "status")),
+                    for name in ("client", "config", "cache", "status", "account", "auth", "account-tests", "account-io")),
                   "package/tailscale-rs/example.c", "package/tailscale-rs/files/stage-header.py"}
 
 

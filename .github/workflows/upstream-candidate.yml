@@ -71,7 +71,7 @@ jobs:
         shell: bash
         run: |
           git add -- 'package/*/Makefile' 'package/*/files/Cargo.lock' \
-            package/protun-openwrt/files/openwrt-{client,config,cache,status}.rs \
+            package/protun-openwrt/files/openwrt-{client,config,cache,status,account,auth,account-tests,account-io}.rs \
             package/tailscale-rs/example.c package/tailscale-rs/files/stage-header.py \
             .github/workflows/sdk-build.yml
           if git diff --cached --quiet; then

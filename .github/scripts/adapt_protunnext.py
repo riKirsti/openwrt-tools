@@ -9,7 +9,7 @@ import opencode_ci
 from check_repository import problems
 
 ADAPTER = Path("package/protun-openwrt/files")
-EDITABLE = {ADAPTER / f"openwrt-{name}.rs" for name in ("client", "config", "cache", "status")}
+EDITABLE = {ADAPTER / f"openwrt-{name}.rs" for name in ("client", "config", "cache", "status", "account", "auth", "account-tests", "account-io")}
 CONTEXT = (Path("Cargo.toml"), Path("src/api"), Path("docs/deployment.md"), Path("src/requirements.json"))
 
 
@@ -31,7 +31,7 @@ def changes(before, after, editable=EDITABLE):
         raise ValueError("OpenCode edited outside the existing OpenWrt adapter")
     for path in changed:
         data = after[path].decode("utf-8")
-        if "\0" in data:
+        if not data.strip() or "\0" in data or list(problems(path, data)):
             raise ValueError("The adapter proposal contains binary data")
     return changed
 
@@ -66,9 +66,8 @@ def adapt(package_root, release, tag, revision, key, package="protun-openwrt"):
         for path in sorted(editable):
             (work / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(package_root / path, work / path)
-        if package == "tailscale-rs":
-            recipe = Path("package/tailscale-rs/Makefile")
-            shutil.copyfile(package_root / recipe, work / recipe)
+        recipe = Path("package") / package / "Makefile"
+        shutil.copyfile(package_root / recipe, work / recipe)
         guidance = package_root / "AGENTS.md"
         if guidance.exists():
             shutil.copyfile(guidance, work / guidance.name)

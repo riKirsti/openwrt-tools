@@ -9,10 +9,10 @@ runs:
         package-manager-cache: false
     - shell: bash
       run: |
-        npm ci --prefix .github/opencode --no-audit --no-fund
-        cli="$GITHUB_WORKSPACE/.github/opencode/node_modules/.bin/opencode"
-        expected=$(node -p "require('./.github/opencode/package.json').dependencies['@opencode/cli']")
+        npm ci --prefix tools/opencode --no-audit --no-fund
+        cli="$GITHUB_WORKSPACE/tools/opencode/node_modules/.bin/opencode"
+        expected=$(node -p "require('./tools/opencode/package.json').dependencies['@opencode/cli']")
         test "$("$cli" --version)" = "opencode v$expected"
         echo "OPENCODE_CLI=$cli" >> "$GITHUB_ENV"
     - shell: bash
-      run: node .github/opencode/check-upstream.mjs
+      run: node tools/opencode/check-upstream.mjs

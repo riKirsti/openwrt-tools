@@ -186,15 +186,31 @@ class UpdateTests(unittest.TestCase):
         recipe = package / "Makefile"
         original = recipe.read_text(encoding="utf-8")
         updates = [("rustls@0.23.45", "0.23.46")]
-        updater.refresh_tailscale_lock(self.root, "cargo", updates)
+        updater.refresh_lock(self.root, "cargo", updates)
         digest = updater.match_one(r"^PKG_HASH:=([a-f0-9]{64})$", original).group(1)
         self.assertEqual(self.updated_source.call_args.kwargs,
                          {"lock_updates": updates, "expected_digest": digest})
         number = updater.match_one(r"^PKG_RELEASE:=(\d+)$", original).group(1)
         expected = original.replace(f"PKG_RELEASE:={number}\n", f"PKG_RELEASE:={int(number) + 1}\n")
         self.assertEqual(recipe.read_text(encoding="utf-8"), expected)
-        updater.refresh_tailscale_lock(self.root, "cargo", updates)
+        updater.refresh_lock(self.root, "cargo", updates)
         self.assertEqual(recipe.read_text(encoding="utf-8"), expected)
+
+    def test_muon_integrity_is_checked_before_unpacking(self):
+        with patch.object(updater, "fetch", return_value=b"not the pinned crate"):
+            with self.assertRaisesRegex(ValueError, "Muon archive checksum"):
+                updater.prepare_muon(self.root / "package/protun-openwrt", self.root)
+
+    def test_protun_lock_refresh_is_targeted(self):
+        package = self.root / "package/protun-openwrt"
+        (package / "files").mkdir()
+        lock = package / "files/Cargo.lock"
+        lock.write_bytes(b"baseline")
+        updates = [("cookie@0.18.2", "0.18.4")]
+        updater.refresh_lock(self.root, "cargo", updates, "protun-openwrt")
+        self.assertEqual(self.updated_source.call_args.args[1], "protun-openwrt")
+        self.assertEqual(self.updated_source.call_args.kwargs["lock_updates"], updates)
+        self.assertEqual(lock.read_bytes(), b"new lock\n")
 
     def test_retargeted_pinned_release_is_rejected(self):
         before = self.snapshot()

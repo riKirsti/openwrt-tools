@@ -7,7 +7,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-MANIFEST = Path(__file__).resolve().parents[1] / "opencode/package.json"
+MANIFEST = Path(__file__).resolve().parents[2] / "tools/opencode/package.json"
 MODEL = json.loads(MANIFEST.read_text(encoding="utf-8"))["config"]["model"]
 
 
@@ -92,14 +92,14 @@ def run(key, prompt, work, editable):
             execution = subprocess.run(
                 [executable, "run", "--standalone", "--format", "json", "--agent", "build",
                  "--model", MODEL, "--", prompt],
-                env={**child, "OPENCODE_API_KEY": key}, stdin=subprocess.DEVNULL, **invocation)
+                timeout=1800, env={**child, "OPENCODE_API_KEY": key}, stdin=subprocess.DEVNULL, **invocation)
             session = completed_session(execution.stdout)
             if execution.returncode:
                 raise ValueError("OpenCode inference exited unsuccessfully")
             print("OpenCode inference completed; verifying the session export.", flush=True)
             exported = subprocess.run(
                 [executable, "session", "export", "--standalone", "--sanitize", session],
-                env=child, stdin=subprocess.DEVNULL, **invocation)
+                timeout=120, env=child, stdin=subprocess.DEVNULL, **invocation)
             if exported.returncode:
                 raise ValueError("OpenCode could not export the private session")
             verify_models(exported.stdout, session)
