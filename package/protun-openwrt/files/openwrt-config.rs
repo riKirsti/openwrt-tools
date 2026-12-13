@@ -342,6 +342,7 @@ impl Config {
             network_available: true,
             pcap_file: None,
             connection_mode,
+            coordination: None,
             sni_strategy: match self.sni_strategy {
                 SniChoice::Random => SniStrategy::Random,
                 SniChoice::Top => SniStrategy::Top,

@@ -70,9 +70,9 @@ keep its last working package and configuration available for rollback.
 
 Official references reviewed:
 
-- [Proton's Unix TUN and socket-protection API](https://github.com/ProtonVPN/protun/blob/v3.0.5/src/api/connection_unix.rs)
-- [Proton connection states and actual protocol](https://github.com/ProtonVPN/protun/blob/v3.0.5/src/api/state.rs)
-- [Proton real-connection examples](https://github.com/ProtonVPN/protun/blob/v3.0.5/src/api/tests/real_connection_tests.rs)
+- [Proton's Unix TUN and socket-protection API](https://github.com/ProtonVPN/protun/blob/v4.0.1/src/api/connection_unix.rs)
+- [Proton connection states and actual protocol](https://github.com/ProtonVPN/protun/blob/v4.0.1/src/api/state.rs)
+- [Proton real-connection examples](https://github.com/ProtonVPN/protun/blob/v4.0.1/src/api/tests/real_connection_tests.rs)
 - [OpenWrt dynamic-interface implementation](https://github.com/openwrt/netifd/blob/06fc904585606ed5a1dfca233ecaa6be9a5ca599/ubus.c)
 - [OpenWrt supervision/retry implementation](https://github.com/openwrt/procd/blob/a9afc12dcd4e1f86ef08eb6744b9a6359bd78ed8/service/instance.c)
 - [Linux TUN lifecycle](https://docs.kernel.org/networking/tuntap.html)

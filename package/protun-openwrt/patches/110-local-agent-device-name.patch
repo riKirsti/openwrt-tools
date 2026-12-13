@@ -1,13 +1,14 @@
 --- a/src/api/account.rs
 +++ b/src/api/account.rs
-@@ -246,4 +246,5 @@
+@@ -253,4 +253,5 @@
      let app = muon::App::new(app_version)
          .map_err(|_| Error::Invalid("API app version"))?
          .with_user_agent(user_agent);
 +    let device_name = app.to_string();
      let client = muon::Client::builder(app, material::environment(&muon_env)?)
-@@ -256,3 +257,3 @@
+@@ -264,3 +265,4 @@
          .map_err(|_| Error::Invalid("account client configuration"))?;
--    let mut cert_settings = CertificateRefreshSettings::new("ProtunNext");
-+    let mut cert_settings = CertificateRefreshSettings::new(device_name);
-     cert_settings.duration = certificate_duration.map(|duration| match duration {
+-    let cert_settings = refresh_settings(certificate_duration);
++    let mut cert_settings = refresh_settings(certificate_duration);
++    cert_settings.device_name = device_name;
+     let saved = match material::load_certificate(cache.as_ref()) {
