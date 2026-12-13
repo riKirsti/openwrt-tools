@@ -55,7 +55,14 @@ ip() {
 }
 jsonfilter() {
     case "$1" in
-        -i) jq -er "$(printf '%s' "${4#@}" | sed 's/\\[\\*\\]/[]/g')" "$2";;
+        -i)
+            input=$2
+            shift 2
+            printf '%s\\n' "$input" >> "$FIXTURE/reads"
+            while [ "$#" -gt 0 ]; do
+                jq -er "$(printf '%s' "${2#@}" | sed 's/\\[\\*\\]/[]/g')" "$input" || return 1
+                shift 2
+            done;;
         -s) printf '%s' "$2" | jq -er "${4#@}";;
     esac
 }
@@ -253,6 +260,21 @@ class ControllerContract(unittest.TestCase):
         self.ready_worker()
         (self.run_dir / "stealth-state.json").unlink()
         self.assertNotEqual(self.invoke("health").returncode, 0)
+
+    def test_readiness_uses_one_snapshot_per_record_and_checks_both_ages(self):
+        for age in (-1, 0, 3, 4):
+            self.ready_worker(monotonic=100 - age)
+            for probe_age in (-1, 0, 65, 66):
+                with self.subTest(age=age, probe_age=probe_age):
+                    self.write("run/stealth-health.json", json.dumps({
+                        "monotonic": 100 - probe_age, "pid": os.getppid(),
+                        "instance": "fixture-instance",
+                    }))
+                    log = self.write("reads", "")
+                    result = self.run_command("sh", "-ec", '. "$FIXTURE/common.sh"; vpn_ready')
+                    self.assertEqual(result.returncode == 0, 0 <= age <= 3 and 0 <= probe_age <= 65)
+                    reads = log.read_text().splitlines()
+                    self.assertEqual(len(reads), len(set(reads)))
 
     def test_old_probe_cannot_confirm_replacement_worker(self):
         self.ready_worker()
