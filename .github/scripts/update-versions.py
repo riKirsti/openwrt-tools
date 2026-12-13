@@ -123,6 +123,53 @@ def manifest_version(source, path):
     return value
 
 
+def withdrawn(lock, index):
+    """Inspect the crates.io sparse index Cargo resolved for this lockfile."""
+    pending = {(p["name"], p["version"]): p["checksum"] for p in lock["package"]
+               if p.get("source") == "registry+https://github.com/rust-lang/crates.io-index"}
+    affected = []
+    for cache in index.glob("index.crates.io-*/.cache"):
+        for name, release in list(pending):
+            key = name.lower()
+            prefix = (key[:2] + "/" + key[2:4] if len(key) >= 4
+                      else "3/" + key[0] if len(key) == 3 else str(len(key)))
+            record = cache / prefix / key
+            if not record.is_file():
+                continue
+            for part in record.read_bytes().split(b"\0"):
+                if not part.startswith(b"{"):
+                    continue
+                row = json.loads(part)
+                if (row["name"], row["vers"]) != (name, release):
+                    continue
+                if row["cksum"] != pending.pop((name, release)):
+                    raise ValueError(f"Registry checksum mismatch for {name}")
+                if row["yanked"]:
+                    affected.append(f"{name}@{release}")
+                break
+    if pending:
+        raise ValueError(f"Incomplete crates.io index for {len(pending)} locked dependencies")
+    return sorted(affected)
+
+
+def repair_lock(cargo, source):
+    index = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/index"
+
+    def scan():
+        subprocess.run([cargo, "fetch", "--locked"], cwd=source, check=True, timeout=480,
+                       stdout=subprocess.DEVNULL)
+        return withdrawn(tomllib.loads((source / "Cargo.lock").read_text(encoding="utf-8")), index)
+
+    if affected := scan():
+        print("Refreshing withdrawn releases: " + ", ".join(affected), flush=True)
+        command = [cargo, "update"]
+        for spec in affected:
+            command.extend(["-p", spec])
+        subprocess.run(command, cwd=source, check=True, timeout=300)
+        if scan():
+            raise ValueError("Resolved lock still contains withdrawn releases")
+
+
 def prepare_muon(package, source):
     """Match the verified crate and patch used by TOOLS_EXTRA_PREPARE."""
     recipe = (package / "Makefile").read_text(encoding="utf-8")
@@ -147,7 +194,7 @@ def prepare_muon(package, source):
 
 
 def updated_source(root, name, tag, cargo, rust_version, revision, model_key="", *,
-                   lock_updates=(), expected_digest=None):
+                   lock_updates=(), expected_digest=None, check_withdrawn=False):
     project = PROJECTS[name]
     release = tag.removeprefix("v")
     url = f"https://codeload.github.com/{project['repository']}/tar.gz/{revision}"
@@ -206,6 +253,8 @@ def updated_source(root, name, tag, cargo, rust_version, revision, model_key="",
                                cwd=build_source, check=True)
         elif not expected_digest:
             subprocess.run([cargo, "update", "--workspace"], cwd=build_source, check=True)
+        if check_withdrawn:
+            repair_lock(cargo, build_source)
         features = ["--features", ",".join(project["features"])] if project["features"] else []
         if name == "protun-openwrt":
             features.insert(0, "--no-default-features")
@@ -287,7 +336,13 @@ def update(root, cargo="cargo", model_key="", replay="", lane="", verify_current
             raise ValueError(f"Upstream stable release regressed for {name}")
         if verify_current and update_package and not replay and version(release) == version(current):
             digest = match_one(r"^PKG_HASH:=([0-9a-f]{64})$", makefile).group(1)
-            updated_source(root, name, tag, cargo, rust_version, pinned, expected_digest=digest)
+            _, checked, _ = updated_source(root, name, tag, cargo, rust_version, pinned,
+                                           expected_digest=digest, check_withdrawn=True)
+            lock_path = make_path.parent / "files/Cargo.lock"
+            if checked.replace(b"\r\n", b"\n") != (root / lock_path).read_bytes().replace(b"\r\n", b"\n"):
+                changes[lock_path] = checked
+                makefile = re.sub(r"^PKG_RELEASE:=\d+$", f"PKG_RELEASE:={revision + 1}", makefile, flags=re.MULTILINE)
+                summary.append(f"{name} refreshed withdrawn dependencies")
             print(f"Verified {name} source, patches and locked ARM64 graph")
         if replay or version(release) > version(current):
             if os.getenv("GITHUB_ACTIONS") == "true" and verify_current and not replay and not model_key:
@@ -300,7 +355,8 @@ def update(root, cargo="cargo", model_key="", replay="", lane="", verify_current
                 raise ValueError(f"Release tag does not match {name}'s source URL: {tag}")
             digest, lock, edits = updated_source(
                 root, name, tag, cargo, rust_version, resolved, "" if replay else model_key,
-                expected_digest=match_one(r"^PKG_HASH:=([0-9a-f]{64})$", makefile).group(1) if replay else None)
+                expected_digest=match_one(r"^PKG_HASH:=([0-9a-f]{64})$", makefile).group(1) if replay else None,
+                check_withdrawn=verify_current and not replay)
             if replay and edits:
                 raise ValueError("Pinned replay cannot change adapter sources")
             if replay and digest != match_one(r"^PKG_HASH:=([0-9a-f]{64})$", makefile).group(1):
@@ -371,6 +427,6 @@ if __name__ == "__main__":
         if args.refresh_tailscale_lock and args.refresh_protun_lock:
             parser.error("refresh one workspace at a time")
         refresh_lock(args.root, args.cargo, args.refresh_tailscale_lock or args.refresh_protun_lock,
-                               "protun-openwrt" if args.refresh_protun_lock else "tailscale-rs")
+                     "protun-openwrt" if args.refresh_protun_lock else "tailscale-rs")
     else:
         update(args.root, args.cargo, os.environ.pop("OPENCODE_API_KEY", ""), args.replay, args.lane, verify_current=True)

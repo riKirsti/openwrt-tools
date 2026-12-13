@@ -197,6 +197,35 @@ class UpdateTests(unittest.TestCase):
         updater.refresh_lock(self.root, "cargo", updates)
         self.assertEqual(recipe.read_text(encoding="utf-8"), expected)
 
+    def test_registry_scan_checks_yanks_hashes_and_completeness(self):
+        package = {"name": "demo", "source": "registry+https://github.com/rust-lang/crates.io-index",
+                   "version": "1.0.0", "checksum": "abc"}
+        lock = {"package": [package, {"name": "local"}]}
+        record = self.root / "index.crates.io-fixture/.cache/de/mo/demo"
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            updater.withdrawn(lock, self.root)
+        record.parent.mkdir(parents=True)
+        record.write_bytes(b'header\0{"name":"demo","vers":"1.0.0","cksum":"abc","yanked":true}\0')
+        self.assertEqual(updater.withdrawn(lock, self.root), ["demo@1.0.0"])
+        record.write_bytes(record.read_bytes().replace(b"true", b"false"))
+        self.assertEqual(updater.withdrawn(lock, self.root), [])
+        package["checksum"] = "wrong"
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            updater.withdrawn(lock, self.root)
+
+    def test_no_release_lock_repairs_are_idempotent_and_do_not_use_inference(self):
+        folder = self.root / "package/protun-openwrt"
+        lock = folder / "files/Cargo.lock"
+        lock.parent.mkdir()
+        lock.write_bytes(b"old lock\n")
+        updater.update(self.root, lane="standard", model_key="unused", verify_current=True)
+        self.assertEqual(lock.read_bytes(), b"new lock\n")
+        self.assertTrue(self.updated_source.call_args.kwargs["check_withdrawn"])
+        self.assertNotIn("unused", self.updated_source.call_args.args)
+        before = self.snapshot()
+        self.assertEqual(updater.update(self.root, lane="standard", verify_current=True), [])
+        self.assertEqual(self.snapshot(), before)
+
     def test_muon_integrity_is_checked_before_unpacking(self):
         with patch.object(updater, "fetch", return_value=b"not the pinned crate"):
             with self.assertRaisesRegex(ValueError, "Muon archive checksum"):

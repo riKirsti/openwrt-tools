@@ -39,4 +39,6 @@ one or more exact dependency versions in its workspace.
 
 Repeat the selected option for additional dependencies. A lockfile change
 increments the package revision without changing the source archive.
-Check the resulting dependency graph and verify both APKs.
+The dependency check compares crates.io checksums and withdrawal flags
+with the Cargo registry index. A targeted refresh must pass a second scan
+and ARM64 dependency resolution. Verify both APKs after changing a lockfile.

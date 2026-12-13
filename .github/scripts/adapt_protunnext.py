@@ -81,7 +81,7 @@ def independent_review(key, work, before, after, editable, objective):
 
 def adapt(package_root, release, tag, revision, key, package="protun-openwrt", prior=None):
     if not key:
-        print(f"OpenCode secret unavailable; checking the existing {package} package")
+        print(f"Checking {package} with the existing adapter")
         return {}
     if package == "tailscale-rs":
         editable, context = TAILSCALE_EDITABLE, TAILSCALE_CONTEXT
