@@ -99,21 +99,27 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::process::id(),
         TEMP.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&temp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&temp, path)?;
-        std::fs::File::open(parent)?.sync_all()
-    })();
-    let _ = fs::remove_file(temp);
-    result
+    publish_file(path, &temp, bytes)?;
+    fs::File::open(parent)?.sync_all()
+}
+
+fn publish_file(path: &Path, temp: &Path, bytes: &[u8]) -> io::Result<()> {
+    if temp.file_name() == path.file_name() {
+        return Err(failure("Staging name conflicts with destination"));
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(temp)?;
+    let result = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(error) = result.and_then(|_| fs::rename(temp, path)) {
+        let _ = fs::remove_file(temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
