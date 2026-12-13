@@ -14,16 +14,14 @@ on:
     outputs:
       patch_sha:
         value: ${{ jobs.prepare.outputs.patch_sha }}
-      review_required:
-        value: ${{ jobs.prepare.outputs.review_required }}
 permissions:
   contents: read
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 65
     outputs:
       patch_sha: ${{ steps.candidate.outputs.sha }}
-      review_required: ${{ steps.candidate.outputs.review_required }}
     steps:
       - name: Checkout the proposed baseline
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,9 +39,9 @@ jobs:
         id: rust
         shell: bash
         run: |
-          rust_version=$(sed -n 's/^      RUST_VERSION: //p' .github/workflows/sdk-build.yml)
+          rust_version=$(sed -n 's/^RUST_VERSION=//p' .github/scripts/sdk.env)
           if [[ ! $rust_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo 'Cannot read the pinned Rust version from sdk-build.yml' >&2
+            echo 'Cannot read the pinned Rust version from sdk.env' >&2
             exit 1
           fi
           rustup toolchain install "$rust_version" --profile minimal --no-self-update
@@ -73,7 +71,7 @@ jobs:
           git add -- 'package/*/Makefile' 'package/*/files/Cargo.lock' \
             package/protun-openwrt/files/openwrt-{client,config,cache,status,account,auth,account-tests,account-io}.rs \
             package/tailscale-rs/example.c package/tailscale-rs/files/stage-header.py \
-            .github/workflows/sdk-build.yml
+            .github/scripts/sdk.env
           if git diff --cached --quiet; then
             echo 'Upstream versions are already current'
             exit 0
@@ -81,10 +79,6 @@ jobs:
           git diff --cached --check
           python3 .github/scripts/check_repository.py
           python3 .github/scripts/validate-candidate.py upstream
-          if git diff --cached -- package/tailscale-rs/Makefile | grep '^+PKG_VERSION:=' >/dev/null; then
-            echo 'review_required=true' >> "$GITHUB_OUTPUT"
-            echo 'Review the Tailscale Rust release changes in a pull request using the proposed patch artifact.' >> "$GITHUB_STEP_SUMMARY"
-          fi
           mkdir -p "$RUNNER_TEMP/upstream-update"
           git diff --cached --binary > "$RUNNER_TEMP/upstream-update/update.patch"
           echo "sha=$(sha256sum "$RUNNER_TEMP/upstream-update/update.patch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -94,11 +88,4 @@ jobs:
           name: proposed-upstream-${{ inputs.lane }}
           path: ${{ runner.temp }}/upstream-update/update.patch
           if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.candidate.outputs.sha != ''
-        with:
-          name: upstream-release-review-${{ inputs.lane }}
-          path: ${{ runner.temp }}/*-release-review.md
-          if-no-files-found: ignore
           retention-days: 14

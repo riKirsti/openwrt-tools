@@ -30,9 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      SDK_ARCH: aarch64_cortex-a53-25.12.6
       PACKAGES_COMMIT: 093d551675b1119a06ef224d419905e8d6b2af1a
-      RUST_VERSION: 1.100.0
       TOOLS_BUILD_MODE: runtime
 
     steps:
@@ -57,9 +55,16 @@ jobs:
           bash .github/scripts/apply-update.sh "$RUNNER_TEMP/upstream-update/update.patch" "$PATCH_SHA" "${{ github.sha }}"
           git diff --cached --check
           python3 .github/scripts/validate-candidate.py "$CANDIDATE_KIND"
-          sdk=$(sed -n 's/^      SDK_ARCH: //p' .github/workflows/sdk-build.yml)
-          [[ "$sdk" =~ ^[a-z0-9_-]+-[0-9]+\.[0-9]+\.[0-9]+$ ]]
+
+      - name: Load the selected SDK and compiler
+        shell: bash
+        run: |
+          sdk=$(sed -n 's/^SDK_ARCH=//p' .github/scripts/sdk.env)
+          rust=$(sed -n 's/^RUST_VERSION=//p' .github/scripts/sdk.env)
+          [[ "$sdk" =~ ^aarch64_cortex-a53-[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$rust" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "SDK_ARCH=$sdk" >> "$GITHUB_ENV"
+          echo "RUST_VERSION=$rust" >> "$GITHUB_ENV"
 
       - name: Check candidate regression tests
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'

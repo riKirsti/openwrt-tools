@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 
-SDK = ".github/workflows/sdk-build.yml"
+SDK = ".github/scripts/sdk.env"
 PACKAGES = ("protun-openwrt", "tailscale-rs")
 UPSTREAM_PATHS = {SDK, *(f"package/{name}/{file}" for name in PACKAGES
                         for file in ("Makefile", "files/Cargo.lock")),
@@ -41,7 +41,7 @@ def validate(mode):
     if SDK in paths:
         original = git("show", f"HEAD:{SDK}").decode()
         candidate = Path(SDK).read_text(encoding="utf-8")
-        pattern = r"(?m)^      SDK_ARCH: (aarch64_cortex-a53)-[0-9]+\.[0-9]+\.[0-9]+$"
+        pattern = r"(?m)^SDK_ARCH=(aarch64_cortex-a53)-[0-9]+\.[0-9]+\.[0-9]+$"
         if (len(re.findall(pattern, candidate)) != 1 or len(re.findall(pattern, original)) != 1
                 or re.sub(pattern, "SDK_ARCH", candidate) != re.sub(pattern, "SDK_ARCH", original)):
             raise ValueError("Only the supported SDK version can change in an upstream candidate")

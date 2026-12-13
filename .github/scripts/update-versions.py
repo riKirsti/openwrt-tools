@@ -20,7 +20,7 @@ from adapt_protunnext import adapt
 
 
 VERSION = r"(\d+\.\d+\.\d+)"
-WORKFLOW = Path(".github/workflows/sdk-build.yml")
+WORKFLOW = Path(".github/scripts/sdk.env")
 PROTUNNEXT = "riKirsti/ProtunNext"
 COMMIT = r"[0-9a-f]{40}"
 
@@ -171,10 +171,23 @@ def updated_source(root, name, tag, cargo, rust_version, revision, model_key="",
         for patch in sorted((root / "package" / name / "patches").glob("*.patch")):
             subprocess.run(["git", "apply", "--check", str(patch)], cwd=source, check=True)
             subprocess.run(["git", "apply", str(patch)], cwd=source, check=True)
+        prior = None
+        if model_key and not expected_digest:
+            recipe = (root / "package" / name / "Makefile").read_text(encoding="utf-8")
+            old = match_one(r"^PKG_SOURCE_COMMIT:=(" + COMMIT + ")$", recipe).group(1)
+            old_hash = match_one(r"^PKG_HASH:=([0-9a-f]{64})$", recipe).group(1)
+            history = fetch(f"https://codeload.github.com/{project['repository']}/tar.gz/{old}")
+            if hashlib.sha256(history).hexdigest() != old_hash:
+                raise ValueError("Previous release archive checksum mismatch")
+            with tarfile.open(fileobj=io.BytesIO(history)) as prior_tar:
+                prior_tar.extractall(work / "prior", filter="data")
+            prior = work / "prior" / f"{archive_name}-{old}"
+            if not prior.is_dir():
+                raise ValueError("Missing previous source tree")
         edits = {}
         if name == "protun-openwrt":
             prepare_muon(root / "package" / name, source)
-            edits = adapt(root, source, tag, revision, model_key)
+            edits = adapt(root, source, tag, revision, model_key, prior=prior)
             for client_source in (root / "package/protun-openwrt/files").glob("openwrt-*.rs"):
                 relative = client_source.relative_to(root)
                 if relative in edits:
@@ -182,7 +195,7 @@ def updated_source(root, name, tag, cargo, rust_version, revision, model_key="",
                 else:
                     shutil.copyfile(client_source, source / client_source.name)
         else:
-            edits = adapt(root, source, tag, revision, model_key, package=name)
+            edits = adapt(root, source, tag, revision, model_key, package=name, prior=prior)
         build_source = (source / project["manifest"]).parent
         if name != "protun-openwrt" or expected_digest:
             shutil.copyfile(root / "package" / name / "files/Cargo.lock", build_source / "Cargo.lock")
@@ -230,7 +243,7 @@ def updated_source(root, name, tag, cargo, rust_version, revision, model_key="",
     return digest, lock, edits
 
 
-def update(root, cargo="cargo", model_key="", replay="", lane=""):
+def update(root, cargo="cargo", model_key="", replay="", lane="", verify_current=False):
     root = root.resolve()
     workflow = (root / WORKFLOW).read_text(encoding="utf-8")
     recipes = {path.parent.name for path in root.glob("package/*/Makefile")}
@@ -241,9 +254,9 @@ def update(root, cargo="cargo", model_key="", replay="", lane=""):
             f"missing recipes={sorted(expected - recipes)}, "
             f"unconfigured recipes={sorted(recipes - expected)}"
         )
-    sdk = match_one(r"^\s+SDK_ARCH: ([a-z0-9_-]+)-" + VERSION + "$", workflow)
+    sdk = match_one(r"^SDK_ARCH=([a-z0-9_-]+)-" + VERSION + "$", workflow)
     architecture, current_openwrt = sdk.group(1), sdk.group(2)
-    rust_version = match_one(r"^\s+RUST_VERSION: " + VERSION + "$", workflow).group(1)
+    rust_version = match_one(r"^RUST_VERSION=" + VERSION + "$", workflow).group(1)
     new_openwrt = current_openwrt if replay or lane == "tailscale" else latest_openwrt(current_openwrt)
     sdk_changed = version(new_openwrt) > version(current_openwrt)
     if sdk_changed and not sdk_available(architecture, new_openwrt):
@@ -270,7 +283,15 @@ def update(root, cargo="cargo", model_key="", replay="", lane=""):
         resolved = release_commit(project["repository"], tag) if update_package and not replay else pinned
         if version(release) == version(current) and resolved != pinned:
             raise ValueError(f"Published {project['repository']} tag {tag} changed commit")
+        if update_package and version(release) < version(current):
+            raise ValueError(f"Upstream stable release regressed for {name}")
+        if verify_current and update_package and not replay and version(release) == version(current):
+            digest = match_one(r"^PKG_HASH:=([0-9a-f]{64})$", makefile).group(1)
+            updated_source(root, name, tag, cargo, rust_version, pinned, expected_digest=digest)
+            print(f"Verified {name} source, patches and locked ARM64 graph")
         if replay or version(release) > version(current):
+            if os.getenv("GITHUB_ACTIONS") == "true" and verify_current and not model_key:
+                raise ValueError("Missing credentials for independent package review")
             expected_url = f"https://codeload.github.com/{project['repository']}/tar.gz/{resolved}"
             source_url = match_one(r"^PKG_SOURCE_URL:=(https://[^\s?]+)$", makefile).group(1)
             source_file = match_one(r"^PKG_SOURCE_URL_FILE:=(\S+)$", makefile).group(1)
@@ -314,7 +335,7 @@ def refresh_lock(root, cargo, dependencies, package="tailscale-rs"):
     revision = match_one(r"^PKG_SOURCE_COMMIT:=(" + COMMIT + ")$", text).group(1)
     digest = match_one(r"^PKG_HASH:=([0-9a-f]{64})$", text).group(1)
     workflow = (root / WORKFLOW).read_text(encoding="utf-8")
-    rust = match_one(r"^\s+RUST_VERSION: " + VERSION + "$", workflow).group(1)
+    rust = match_one(r"^RUST_VERSION=" + VERSION + "$", workflow).group(1)
     _, updated, _ = updated_source(root, package, f"v{release}", cargo, rust, revision,
                                   lock_updates=dependencies, expected_digest=digest)
     lock = recipe.parent / "files/Cargo.lock"
@@ -350,4 +371,4 @@ if __name__ == "__main__":
         refresh_lock(args.root, args.cargo, args.refresh_tailscale_lock or args.refresh_protun_lock,
                                "protun-openwrt" if args.refresh_protun_lock else "tailscale-rs")
     else:
-        update(args.root, args.cargo, os.environ.pop("OPENCODE_API_KEY", ""), args.replay, args.lane)
+        update(args.root, args.cargo, os.environ.pop("OPENCODE_API_KEY", ""), args.replay, args.lane, verify_current=True)

@@ -24,7 +24,7 @@ class UpdateTests(unittest.TestCase):
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
         workflow = (self.root / updater.WORKFLOW).read_text(encoding="utf-8")
-        self.sdk = updater.match_one(r"^\s+SDK_ARCH: ([a-z0-9_-]+)-" + updater.VERSION + "$", workflow)
+        self.sdk = updater.match_one(r"^SDK_ARCH=([a-z0-9_-]+)-" + updater.VERSION + "$", workflow)
         self.current_sdk = self.sdk.group(2)
         major, minor, micro = updater.version(self.current_sdk)
         self.next_sdk = f"{major}.{minor}.{micro + 1}"
@@ -70,7 +70,7 @@ class UpdateTests(unittest.TestCase):
                 revision = int(updater.match_one(r"^PKG_RELEASE:=(\d+)$", text).group(1))
                 expected = text.replace(f"PKG_RELEASE:={revision}\n", f"PKG_RELEASE:={revision + 1}\n")
                 self.assertEqual((self.root / path).read_text(encoding="utf-8"), expected)
-        self.assertIn(f"SDK_ARCH: {self.sdk.group(1)}-{self.next_sdk}",
+        self.assertIn(f"SDK_ARCH={self.sdk.group(1)}-{self.next_sdk}",
                       (self.root / updater.WORKFLOW).read_text(encoding="utf-8"))
         self.updated_source.assert_not_called()
 
@@ -251,7 +251,13 @@ class AdapterScopeTests(unittest.TestCase):
                 (root / path).write_text("baseline", encoding="utf-8")
             editable_path = Path("package/tailscale-rs/files/stage-header.py")
 
-            def suggest(key, prompt, workspace, editable):
+            def suggest(key, prompt, workspace, editable, model=None):
+                if model:
+                    self.assertEqual(model, agent.REVIEWER)
+                    self.assertEqual(editable, ["verdict.txt"])
+                    self.assertIn("update", (workspace / "candidate.diff").read_text())
+                    (workspace / "verdict.txt").write_text("accept")
+                    return
                 self.assertIn("tailscale-rs", prompt)
                 self.assertEqual((workspace / "release/CHANGELOG.md").read_text(encoding="utf-8"), "New C option")
                 self.assertEqual((workspace / "AGENTS.md").read_text(encoding="utf-8"), "Verify pinned claims")
