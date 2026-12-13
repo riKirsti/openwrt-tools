@@ -1,12 +1,11 @@
 # Build and package
 
-Commit the source files to `main`, then run **Build OpenWrt tools APKs** in
-GitHub Actions. Package and build-script changes also start a build automatically.
-Successful builds on `main` commit one latest APK per package to `build/`.
-Pull requests build and verify without publishing.
+The SDK tag and Rust version are pinned in `.github/scripts/sdk.env`.
+The **Build OpenWrt tools APKs** workflow builds and tests both packages.
+The `build/` directory holds one APK per package, named with its version
+and release counter.
 
-The SDK tag, pinned Rust version, and build mode are in
-`.github/workflows/sdk-build.yml`. `runtime` mode uses optimization level 3 and
+Select the build mode in `.github/workflows/sdk-build.yml`. `runtime` mode uses optimization level 3 and
 ThinLTO. `fast` mode uses optimization level 1 with LTO disabled.
 
 CI uses prebuilt Rust with the OpenWrt linker and caches downloads and compilation

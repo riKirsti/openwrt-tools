@@ -154,7 +154,8 @@ class UpdateTests(unittest.TestCase):
                 other_path = self.root / "package" / other / "Makefile"
                 other_before = other_path.read_bytes()
                 (path.parent / "files").mkdir(exist_ok=True)
-                updater.update(self.root, replay=name)
+                updater.update(self.root, replay=name, model_key="unused")
+                self.assertEqual(self.updated_source.call_args.args[6], "")
                 self.assertEqual(self.updated_source.call_args.args[5], self.commits[updater.PROJECTS[name]["repository"]])
                 self.assertEqual(other_path.read_bytes(), other_before)
         self.latest_tag.assert_not_called()
@@ -235,6 +236,16 @@ class AdapterScopeTests(unittest.TestCase):
             agent.changes(baseline, {**baseline, source: b"changed"})
         with self.assertRaisesRegex(ValueError, "outside"):
             agent.changes(baseline, {source: b"upstream"})
+
+    def test_account_identity_and_regression_fixtures_are_protected(self):
+        import adapt_protunnext as agent
+
+        account = agent.ADAPTER / "openwrt-account.rs"
+        before = {account: b"client.register_sdk(sdk).send_with_sdk(req, sdk)"}
+        with self.assertRaisesRegex(ValueError, "SDK"):
+            agent.changes(before, {account: b"client.send(req)"})
+        for name in ("openwrt-account-tests.rs", "openwrt-event-tests.rs"):
+            self.assertNotIn(agent.ADAPTER / name, agent.EDITABLE)
 
     def test_tailscale_adaptation_reads_pinned_context_but_preserves_recipe(self):
         import adapt_protunnext as agent

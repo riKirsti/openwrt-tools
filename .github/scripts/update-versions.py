@@ -290,7 +290,7 @@ def update(root, cargo="cargo", model_key="", replay="", lane="", verify_current
             updated_source(root, name, tag, cargo, rust_version, pinned, expected_digest=digest)
             print(f"Verified {name} source, patches and locked ARM64 graph")
         if replay or version(release) > version(current):
-            if os.getenv("GITHUB_ACTIONS") == "true" and verify_current and not model_key:
+            if os.getenv("GITHUB_ACTIONS") == "true" and verify_current and not replay and not model_key:
                 raise ValueError("Missing credentials for independent package review")
             expected_url = f"https://codeload.github.com/{project['repository']}/tar.gz/{resolved}"
             source_url = match_one(r"^PKG_SOURCE_URL:=(https://[^\s?]+)$", makefile).group(1)
@@ -299,8 +299,10 @@ def update(root, cargo="cargo", model_key="", replay="", lane="", verify_current
             if configured_url != expected_url:
                 raise ValueError(f"Release tag does not match {name}'s source URL: {tag}")
             digest, lock, edits = updated_source(
-                root, name, tag, cargo, rust_version, resolved, model_key,
+                root, name, tag, cargo, rust_version, resolved, "" if replay else model_key,
                 expected_digest=match_one(r"^PKG_HASH:=([0-9a-f]{64})$", makefile).group(1) if replay else None)
+            if replay and edits:
+                raise ValueError("Pinned replay cannot change adapter sources")
             if replay and digest != match_one(r"^PKG_HASH:=([0-9a-f]{64})$", makefile).group(1):
                 raise ValueError(f"Pinned replay source checksum changed: {name}")
             changes.update(edits)

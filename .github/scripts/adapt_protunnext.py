@@ -9,7 +9,7 @@ import opencode_ci
 from check_repository import problems
 
 ADAPTER = Path("package/protun-openwrt/files")
-EDITABLE = {ADAPTER / f"openwrt-{name}.rs" for name in ("client", "config", "cache", "status", "account", "auth", "account-tests", "account-io")}
+EDITABLE = {ADAPTER / f"openwrt-{name}.rs" for name in ("client", "config", "cache", "status", "account", "auth", "account-io")}
 CONTEXT = (Path("Cargo.toml"), Path("src/api"), Path("docs/deployment.md"), Path("src/requirements.json"))
 
 
@@ -33,6 +33,10 @@ def changes(before, after, editable=EDITABLE):
         data = after[path].decode("utf-8")
         if not data.strip() or "\0" in data or list(problems(path, data)):
             raise ValueError("The adapter proposal contains binary data")
+        if path == ADAPTER / "openwrt-account.rs":
+            for required in (".register_sdk(", ".send_with_sdk(", "protun-openwrt-account"):
+                if data.count(required) < before[path].decode().count(required):
+                    raise ValueError("Account adapter lost a required SDK integration")
     return changed
 
 
@@ -93,13 +97,17 @@ def adapt(package_root, release, tag, revision, key, package="protun-openwrt", p
         objective = (
             "Reuse ProtunNext APIs, preserve existing config inputs, status contracts, "
             "Direct-at-boot ownership and explicit transport policy. "
-            "Make only necessary adapter compatibility changes."
+            "Preserve Muon SDK registration, send_with_sdk, staged sign-in and selector ownership. "
+            "Make only compatibility changes justified by the actual upstream delta."
         )
     with tempfile.TemporaryDirectory(prefix=f"{package}-adapter-") as folder:
         work = Path(folder)
         for path in sorted(editable):
             (work / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(package_root / path, work / path)
+        if package == "protun-openwrt":
+            for filename in ("openwrt-account-tests.rs", "openwrt-event-tests.rs", "muon-account-sdk.patch"):
+                shutil.copyfile(package_root / ADAPTER / filename, work / ADAPTER / filename)
         recipe = Path("package") / package / "Makefile"
         shutil.copyfile(package_root / recipe, work / recipe)
         guidance = package_root / "AGENTS.md"

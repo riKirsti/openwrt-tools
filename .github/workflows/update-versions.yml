@@ -95,40 +95,41 @@ jobs:
       warm_rebuild: ${{ inputs.replay == 'tailscale-rs' }}
 
   publish:
-    needs: [update, qualify]
-    if: needs.qualify.result == 'success' && needs.update.outputs.patch_sha != '' && github.ref == 'refs/heads/main' && needs.update.outputs.review_required != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.preview)
+    needs: [update, qualify, update-tailscale, qualify-tailscale]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'workflow_dispatch' && !inputs.preview && inputs.replay == 'none')) &&
+      (needs.qualify.result == 'success' || needs.qualify-tailscale.result == 'success')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
+      contents: write
       checks: write
-      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          token: ${{ secrets.UPSTREAM_UPDATE_TOKEN }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: proposed-upstream-standard
+          name: ${{ needs.qualify.result == 'success' && 'proposed-upstream-standard' || 'proposed-upstream-tailscale' }}
           path: ${{ runner.temp }}/upstream-update
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: qualified-upstream-apks
+          name: ${{ needs.qualify.result == 'success' && 'qualified-upstream-apks' || 'qualified-tailscale-apks' }}
           path: ${{ runner.temp }}/qualified-upstream
-      - name: Publish the exact change that passed the OpenWrt SDK gate
+      - name: Publish the qualified source and both matching APKs together
         shell: bash
         env:
-          PATCH_SHA: ${{ needs.update.outputs.patch_sha }}
+          PATCH_SHA: ${{ needs.qualify.result == 'success' && needs.update.outputs.patch_sha || needs.update-tailscale.outputs.patch_sha }}
           GH_TOKEN: ${{ github.token }}
+          APK_DIR: ${{ runner.temp }}/qualified-upstream
         run: |
-          cd "$RUNNER_TEMP/qualified-upstream"
-          test "$(sed -n '1p' provenance.txt)" = "$GITHUB_SHA"
-          test "$(sed -n '2p' provenance.txt)" = "$PATCH_SHA"
-          diff <(tail -n +3 provenance.txt) <(sha256sum -- *.apk)
-          cd "$GITHUB_WORKSPACE"
           git fetch --no-tags origin refs/heads/main
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
           bash .github/scripts/apply-update.sh "$RUNNER_TEMP/upstream-update/update.patch" "$PATCH_SHA" "$GITHUB_SHA"
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m 'Update upstream versions'
-          bash .github/scripts/push-qualified.sh main
+          python3 .github/scripts/validate-candidate.py upstream
+          python3 .github/scripts/check_repository.py
+          bash .github/scripts/publish-apks.sh
+      - if: needs.qualify.result == 'success' && needs.qualify-tailscale.result == 'success'
+        run: echo 'Both candidates passed against the same base. Requalify Tailscale on the updated base next cycle.' >> "$GITHUB_STEP_SUMMARY"

@@ -80,6 +80,16 @@ class MaintenanceTests(unittest.TestCase):
                            cwd=root, check=True, capture_output=True)
             self.assertEqual(text.read_text(encoding="utf-8"), "candidate\n")
 
+    def test_recipe_change_requires_matching_source_and_revision(self):
+        check = load("validate-candidate").recipe_transition
+        old = "PKG_VERSION:=1.0.0\nPKG_RELEASE:=3\nPKG_HASH:=a\nPKG_SOURCE_COMMIT:=b\n"
+        next_release = old.replace(":=3", ":=4")
+        check(old, next_release)
+        for invalid in (old, next_release + "extra command\n", next_release.replace(":=a", ":=c"),
+                        next_release.replace("1.0.0", "1.1.0"), next_release.replace("1.0.0", "0.9.0")):
+            with self.assertRaises(ValueError):
+                check(old, invalid)
+
     def test_candidate_scope_excludes_trusted_build_and_publishing_code(self):
         allowed = load("validate-candidate").allowed
         self.assertTrue(allowed("package/tailscale-rs/files/stage-header.py", "upstream"))

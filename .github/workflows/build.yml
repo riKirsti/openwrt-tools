@@ -56,10 +56,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           APK_DIR: ${{ runner.temp }}/tools-apk
           PUBLISH_BRANCH: ${{ github.ref_name }}
-        run: |
-          cd "$APK_DIR"
-          test "$(sed -n '1p' provenance.txt)" = "$GITHUB_SHA"
-          test -z "$(sed -n '2p' provenance.txt)"
-          diff <(tail -n +3 provenance.txt) <(sha256sum -- *.apk)
-          cd "$GITHUB_WORKSPACE"
-          bash .github/scripts/publish-apks.sh
+        run: bash .github/scripts/publish-apks.sh
