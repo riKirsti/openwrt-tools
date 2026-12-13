@@ -95,6 +95,27 @@ impl DiskCache {
             CacheKey::ApiSession => "session.bin",
         }
     }
+    fn lock(&self) -> io::Result<File> {
+        // Each operation needs its own open file description, including on cloned caches.
+        let fd = unsafe {
+            libc::openat(
+                self.0.directory.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let guard = unsafe { File::from_raw_fd(fd) };
+        while unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(guard)
+    }
     fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
         let name = CString::new(name).unwrap();
         let fd = unsafe {
@@ -126,7 +147,12 @@ impl DiskCache {
         }
         Ok(Some(bytes))
     }
-    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    fn write(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        before_publish: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         if bytes.len() > 1_048_576 {
             return Err(failure("Session cache entry is too large"));
         }
@@ -153,6 +179,7 @@ impl DiskCache {
             let mut file = unsafe { File::from_raw_fd(fd) };
             file.write_all(bytes)?;
             file.sync_all()?;
+            before_publish()?;
             if unsafe { libc::renameat(dir, temporary.as_ptr(), dir, name.as_ptr()) } < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -175,15 +202,18 @@ impl DiskCache {
     }
     pub fn save_selector(&self, selector: &Selector) -> io::Result<()> {
         selector.validate()?;
+        let _guard = self.lock()?;
         self.write(
             "fork.json",
             &serde_json::to_vec(selector).map_err(|_| failure("Cannot encode fork selector"))?,
-        )?;
-        self.delete("session.bin")?;
-        self.delete("certificate.bin")?;
-        Ok(())
+            || {
+                self.delete("session.bin")?;
+                self.delete("certificate.bin")
+            },
+        )
     }
     pub fn take_selector(&self) -> io::Result<Option<ForkSelectorInfo>> {
+        let _guard = self.lock()?;
         let Some(bytes) = self.read("fork.json")? else {
             return Ok(None);
         };
@@ -194,6 +224,7 @@ impl DiskCache {
         Ok(Some(selector))
     }
     pub fn clear(&self) -> io::Result<()> {
+        let _guard = self.lock()?;
         for name in [
             "certificate.bin",
             "private-key.bin",
@@ -207,12 +238,16 @@ impl DiskCache {
 }
 impl PersistentCache for DiskCache {
     fn put(&self, key: CacheKey, bytes: Vec<u8>) {
-        if self.write(Self::name(key), &bytes).is_err() {
+        if self
+            .lock()
+            .and_then(|_guard| self.write(Self::name(key), &bytes, || Ok(())))
+            .is_err()
+        {
             self.mark_error()
         }
     }
     fn get(&self, key: CacheKey) -> Option<Vec<u8>> {
-        match self.read(Self::name(key)) {
+        match self.lock().and_then(|_guard| self.read(Self::name(key))) {
             Ok(v) => v,
             Err(_) => {
                 self.mark_error();
@@ -221,7 +256,11 @@ impl PersistentCache for DiskCache {
         }
     }
     fn remove(&self, key: CacheKey) {
-        if self.delete(Self::name(key)).is_err() {
+        if self
+            .lock()
+            .and_then(|_guard| self.delete(Self::name(key)))
+            .is_err()
+        {
             self.mark_error()
         }
     }
@@ -256,6 +295,48 @@ mod tests {
         assert!(c.failed());
         fs::remove_file(dir.join("session.bin")).unwrap();
         drop(c);
+        fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn concurrent_consumers_share_one_selector() {
+        let dir = std::env::temp_dir().join(format!("protun-fork-race-{}", std::process::id()));
+        let cache = DiskCache::open(&dir).unwrap();
+        let selector = Selector {
+            selector: "s".repeat(16_384),
+            cookies: vec![],
+        };
+        fs::create_dir(dir.join("certificate.bin")).unwrap();
+        assert!(cache.save_selector(&selector).is_err());
+        assert!(!dir.join("fork.json").exists());
+        fs::remove_dir(dir.join("certificate.bin")).unwrap();
+
+        cache.save_selector(&selector).unwrap();
+        let start = std::sync::Barrier::new(4);
+        let consumers = [
+            cache.clone(),
+            cache.clone(),
+            DiskCache::open(&dir).unwrap(),
+            DiskCache::open(&dir).unwrap(),
+        ];
+        let results = std::thread::scope(|scope| {
+            let start = &start;
+            let handles = consumers.map(|consumer| {
+                scope.spawn(move || {
+                    start.wait();
+                    consumer.take_selector().unwrap().map(|info| info.selector)
+                })
+            });
+            handles.map(|handle| handle.join().unwrap())
+        });
+        assert_eq!(
+            results.into_iter().flatten().collect::<Vec<_>>(),
+            [selector.selector.clone()]
+        );
+        cache.save_selector(&selector).unwrap();
+        assert_eq!(
+            cache.take_selector().unwrap().unwrap().selector,
+            selector.selector
+        );
         fs::remove_dir(dir).unwrap();
     }
     #[test]
