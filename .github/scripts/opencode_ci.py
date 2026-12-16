@@ -55,6 +55,27 @@ def completed_session(output):
     return sessions.pop()
 
 
+def session_counts(messages):
+    """Only numeric counters from the sanitized export, not a billing ledger."""
+    totals = dict(turns=0, compactions=0, tools=0, missing_usage=0,
+                  input=0, output=0, reasoning=0, cache_read=0, cache_write=0)
+    for message in messages:
+        if message["type"] not in ("assistant", "compaction"):
+            continue
+        totals["turns" if message["type"] == "assistant" else "compactions"] += 1
+        totals["tools"] += sum(part.get("type") == "tool" for part in message.get("content", []))
+        tokens = message.get("tokens") or {}
+        cache = tokens.get("cache") or {}
+        counts = {key: tokens.get(key) for key in ("input", "output", "reasoning")}
+        counts.update(cache_read=cache.get("read"), cache_write=cache.get("write"))
+        if any(type(n) is not int or n < 0 for n in counts.values()):
+            totals["missing_usage"] += 1
+            continue
+        for key, value in counts.items():
+            totals[key] += value
+    return totals
+
+
 def verify_models(output, session, selected=MODEL):
     exported = json.loads(output)
     provider, model = selected.split("/")
@@ -69,6 +90,7 @@ def verify_models(output, session, selected=MODEL):
             raise ValueError("OpenCode assistant turn used a different provider or model")
         if message.get("error"):
             raise ValueError("OpenCode session contained an unsuccessful assistant turn")
+    print("Session counters", json.dumps(session_counts(exported["messages"])), flush=True)
 
 
 def run(key, prompt, work, editable, model=MODEL):
@@ -90,7 +112,8 @@ def run(key, prompt, work, editable, model=MODEL):
             invocation = {"cwd": work, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL,
                           "encoding": "utf-8", "check": False}
             execution = subprocess.run(
-                [executable, "run", "--standalone", "--format", "json", "--agent", "build",
+                [executable, "run", "--standalone", "--title", "Repository checks",
+                 "--format", "json", "--agent", "build",
                  "--model", model, "--", prompt],
                 timeout=1800, env={**child, "OPENCODE_API_KEY": key}, stdin=subprocess.DEVNULL, **invocation)
             session = completed_session(execution.stdout)
