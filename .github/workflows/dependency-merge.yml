@@ -1,0 +1,105 @@
+name: Queue Dependabot updates
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  queue:
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.id == 49699333 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.head_ref, 'dependabot/') &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # Never check out or execute the pull request in this privileged job.
+      - name: Request native auto-merge for a verified dependency commit
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, re, subprocess
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path]))
+
+          def skip(reason):
+              print(f"Manual review required - {reason}")
+              raise SystemExit(0)
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+              pr = json.load(event)["pull_request"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = pr["head"]["sha"]
+          if pr["commits"] != 1 or pr.get("auto_merge"):
+              skip("expected a single new commit")
+          data = api(f"repos/{repo}/commits/{sha}")
+          if (data["sha"] != sha or len(data["parents"]) != 1
+                  or (data["author"] or {}).get("id") != 49699333
+                  or not data["commit"]["verification"]["verified"]):
+              skip("unverified commit")
+
+          files = data["files"]
+          if (not files or len(files) != pr["changed_files"]
+                  or any(f["status"] != "modified" for f in files)):
+              skip("unexpected file set")
+          paths = {f["filename"] for f in files}
+          branch = pr["head"]["ref"]
+          if branch.startswith("dependabot/github_actions/"):
+              pin = re.compile(r"( *(?:- )?uses: [\w./-]+)@[0-9a-f]{40} # v?(\d+)\.\d+\.\d+ *")
+              for f in files:
+                  if not re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", f["filename"]):
+                      skip("outside workflows")
+                  lines = f.get("patch", "").splitlines()
+                  def pins(sign):
+                      changes = [line[1:] for line in lines if line.startswith(sign)]
+                      matches = [pin.fullmatch(line) for line in changes]
+                      if not matches or not all(matches) or len(matches) * 2 != f["changes"]:
+                          skip("expected only pinned action upgrades")
+                      return [m.groups() for m in matches]
+                  if pins("-") != pins("+"):
+                      skip("action name or major version changed")
+          elif branch.startswith("dependabot/npm_and_yarn/tools/opencode/"):
+              if paths != {"tools/opencode/package.json", "tools/opencode/package-lock.json"}:
+                  skip("outside the CLI manifest and lockfile")
+              manifest = next(f for f in files if f["filename"].endswith("/package.json"))
+              versions = re.findall(r'^[+-] +"@opencode/cli": "(\d+)\.(\d+)\.(\d+)"[,]?$',
+                                    manifest.get("patch", ""), re.M)
+              if manifest["changes"] != 2 or len(versions) != 2 or versions[0][0] != versions[1][0]:
+                  skip("expected a same-major CLI update")
+              old, new = (".".join(v) for v in versions)
+              if tuple(map(int, versions[0])) >= tuple(map(int, versions[1])):
+                  skip("CLI version did not increase")
+              lock = next(f for f in files if f is not manifest)
+              def normalized(sign, version):
+                  result = []
+                  for line in lock.get("patch", "").splitlines():
+                      if line.startswith(sign):
+                          value = line[1:].replace(version, "<version>")
+                          if re.fullmatch(r' +"integrity": "sha512-[a-zA-Z0-9+/]{86}==",?', value):
+                              value = "integrity"
+                          elif not re.fullmatch(
+                              r' +"(?:@opencode/cli[-\w]*|version)": "<version>",?'
+                              r'| +"resolved": "https://registry\.npmjs\.org/@opencode/'
+                              r'(cli[-\w]*)/-/\1-<version>\.tgz",?', value
+                          ):
+                              skip("unexpected lockfile edit")
+                          result.append(value)
+                  if not result or len(result) * 2 != lock["changes"]:
+                      skip("incomplete lockfile diff")
+                  return result
+              if normalized("-", old) != normalized("+", new):
+                  skip("CLI package set changed")
+          else:
+              skip("unsupported ecosystem")
+
+          subprocess.run(["gh", "pr", "merge", str(pr["number"]), "--repo", repo,
+                          "--auto", "--squash", "--match-head-commit", sha], check=True)
