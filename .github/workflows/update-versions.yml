@@ -72,9 +72,48 @@ jobs:
     secrets:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
 
+  combine:
+    needs: [update, update-tailscale]
+    if: needs.update.outputs.patch_sha != '' && needs.update-tailscale.outputs.patch_sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.combine.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: proposed-upstream-*
+          path: ${{ runner.temp }}/updates
+      - id: combine
+        env:
+          STANDARD_SHA: ${{ needs.update.outputs.patch_sha }}
+          TAILSCALE_SHA: ${{ needs.update-tailscale.outputs.patch_sha }}
+        run: |
+          bash .github/scripts/combine-updates.sh \
+            "$RUNNER_TEMP/updates/proposed-upstream-standard/update.patch" \
+            "$RUNNER_TEMP/updates/proposed-upstream-tailscale/update.patch" \
+            "$RUNNER_TEMP/update.patch"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proposed-upstream-combined
+          path: ${{ runner.temp }}/update.patch
+          if-no-files-found: error
+          retention-days: 14
+
+  combined:
+    needs: combine
+    uses: ./.github/workflows/sdk-build.yml
+    with:
+      update_patch_sha: ${{ needs.combine.outputs.sha }}
+      patch_artifact: proposed-upstream-combined
+      apk_artifact: qualified-combined-apks
+
   qualify:
-    needs: update
-    if: needs.update.outputs.patch_sha != ''
+    needs: [update, combined]
+    if: ${{ !cancelled() && needs.update.result == 'success' && needs.update.outputs.patch_sha != '' && needs.combined.result != 'success' }}
     permissions:
       contents: read
     uses: ./.github/workflows/sdk-build.yml
@@ -85,8 +124,8 @@ jobs:
       warm_rebuild: ${{ inputs.replay != '' && inputs.replay != 'none' }}
 
   qualify-tailscale:
-    needs: update-tailscale
-    if: needs.update-tailscale.outputs.patch_sha != ''
+    needs: [update-tailscale, combined]
+    if: ${{ !cancelled() && needs.update-tailscale.result == 'success' && needs.update-tailscale.outputs.patch_sha != '' && needs.combined.result != 'success' }}
     uses: ./.github/workflows/sdk-build.yml
     with:
       update_patch_sha: ${{ needs.update-tailscale.outputs.patch_sha }}
@@ -95,12 +134,12 @@ jobs:
       warm_rebuild: ${{ inputs.replay == 'tailscale-rs' }}
 
   publish:
-    needs: [update, qualify, update-tailscale, qualify-tailscale]
+    needs: [combine, combined, update, qualify, update-tailscale, qualify-tailscale]
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' &&
       (github.event_name == 'schedule' ||
        (github.event_name == 'workflow_dispatch' && !inputs.preview && inputs.replay == 'none')) &&
-      (needs.qualify.result == 'success' || needs.qualify-tailscale.result == 'success')
+      (needs.combined.result == 'success' || needs.qualify.result == 'success' || needs.qualify-tailscale.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -112,16 +151,16 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.qualify.result == 'success' && 'proposed-upstream-standard' || 'proposed-upstream-tailscale' }}
+          name: ${{ needs.combined.result == 'success' && 'proposed-upstream-combined' || needs.qualify.result == 'success' && 'proposed-upstream-standard' || 'proposed-upstream-tailscale' }}
           path: ${{ runner.temp }}/upstream-update
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.qualify.result == 'success' && 'qualified-upstream-apks' || 'qualified-tailscale-apks' }}
+          name: ${{ needs.combined.result == 'success' && 'qualified-combined-apks' || needs.qualify.result == 'success' && 'qualified-upstream-apks' || 'qualified-tailscale-apks' }}
           path: ${{ runner.temp }}/qualified-upstream
       - name: Publish the qualified source and both matching APKs together
         shell: bash
         env:
-          PATCH_SHA: ${{ needs.qualify.result == 'success' && needs.update.outputs.patch_sha || needs.update-tailscale.outputs.patch_sha }}
+          PATCH_SHA: ${{ needs.combined.result == 'success' && needs.combine.outputs.sha || needs.qualify.result == 'success' && needs.update.outputs.patch_sha || needs.update-tailscale.outputs.patch_sha }}
           GH_TOKEN: ${{ github.token }}
           APK_DIR: ${{ runner.temp }}/qualified-upstream
         run: |
@@ -132,4 +171,4 @@ jobs:
           python3 .github/scripts/check_repository.py
           bash .github/scripts/publish-apks.sh
       - if: needs.qualify.result == 'success' && needs.qualify-tailscale.result == 'success'
-        run: echo 'Both candidates passed against the same base. Requalify Tailscale on the updated base next cycle.' >> "$GITHUB_STEP_SUMMARY"
+        run: echo 'Combined validation failed. Published the isolated standard update. Recheck the remaining candidate against the new base.' >> "$GITHUB_STEP_SUMMARY"

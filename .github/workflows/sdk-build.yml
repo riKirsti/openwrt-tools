@@ -148,10 +148,12 @@ jobs:
         shell: bash
         env:
           PATCH_SHA: ${{ inputs.update_patch_sha }}
+          SDK_DIGEST: ${{ steps.sdk.outputs.image-ref }}
         run: |
           cd "$RUNNER_TEMP/tools-apk"
           printf '%s\n%s\n' "$GITHUB_SHA" "$PATCH_SHA" > provenance.txt
           sha256sum -- *.apk >> provenance.txt
+          printf '%s\n' "$SDK_DIGEST" "$RUST_VERSION" "$PACKAGES_COMMIT" > toolchain.txt
 
       - name: Upload verified APKs for review and device testing
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -160,6 +162,7 @@ jobs:
           path: |
             ${{ runner.temp }}/tools-apk/*.apk
             ${{ runner.temp }}/tools-apk/provenance.txt
+            ${{ runner.temp }}/tools-apk/toolchain.txt
             ${{ runner.temp }}/tools-apk/benchmark.json
           if-no-files-found: error
           retention-days: 14
