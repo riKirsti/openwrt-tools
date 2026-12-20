@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "dependencies": {
-    "@opencode/cli": "2.5.1"
+    "@opencode/cli": "2.6.1"
   },
   "config": {
     "model": "opencode/gpt-6.2-sol"
