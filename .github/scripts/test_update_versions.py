@@ -15,6 +15,16 @@ spec.loader.exec_module(updater)
 
 
 class UpdateTests(unittest.TestCase):
+    def test_plan_uses_only_the_selected_release(self):
+        for lane, name in (("standard", "protun-openwrt"), ("tailscale", "tailscale-rs")):
+            text = (self.root / "package" / name / "Makefile").read_text()
+            current = updater.match_one(r"^PKG_VERSION:=" + updater.VERSION + "$", text).group(1)
+            with patch.object(updater, "latest_tag", return_value="v" + current) as release:
+                self.assertFalse(updater.review_needed(self.root, lane))
+                release.assert_called_once_with(updater.PROJECTS[name]["repository"])
+                release.return_value = "v9999.0.0"
+                self.assertTrue(updater.review_needed(self.root, lane))
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

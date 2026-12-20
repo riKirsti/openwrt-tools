@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -31,8 +32,18 @@ def fetch(url, token=None, accept=None):
         headers["Authorization"] = "Bearer " + token
     if accept:
         headers["Accept"] = accept
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as response:
-        return response.read()
+    request = urllib.request.Request(url, headers=headers)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.read()
+        except urllib.error.HTTPError as error:
+            if attempt == 2 or error.code not in {429, 500, 502, 503, 504}:
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt == 2:
+                raise
+        time.sleep(2 ** attempt)
 
 
 def version(value):
@@ -292,6 +303,14 @@ def updated_source(root, name, tag, cargo, rust_version, revision, model_key="",
     return digest, lock, edits
 
 
+def review_needed(root, lane):
+    """Resolve release metadata before installing the inference CLI."""
+    name = {"standard": "protun-openwrt", "tailscale": "tailscale-rs"}[lane]
+    recipe = (root / "package" / name / "Makefile").read_text(encoding="utf-8")
+    current = match_one(r"^PKG_VERSION:=" + VERSION + "$", recipe).group(1)
+    return version(latest_tag(PROJECTS[name]["repository"]).removeprefix("v")) > version(current)
+
+
 def update(root, cargo="cargo", model_key="", replay="", lane="", verify_current=False):
     root = root.resolve()
     workflow = (root / WORKFLOW).read_text(encoding="utf-8")
@@ -415,13 +434,18 @@ def lock_update(value):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--plan", action="store_true")
     parser.add_argument("--cargo", default="cargo")
     parser.add_argument("--replay", choices=sorted(PROJECTS), default="")
     parser.add_argument("--lane", choices=("standard", "tailscale"), default="")
     parser.add_argument("--refresh-tailscale-lock", action="append", type=lock_update)
     parser.add_argument("--refresh-protun-lock", action="append", type=lock_update)
     args = parser.parse_args()
-    if args.refresh_tailscale_lock or args.refresh_protun_lock:
+    if args.plan:
+        needed = not args.replay and review_needed(args.root, args.lane)
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            print("review=" + str(needed).lower(), file=out)
+    elif args.refresh_tailscale_lock or args.refresh_protun_lock:
         if args.lane or args.replay:
             parser.error("a lockfile refresh cannot be combined with a release check")
         if args.refresh_tailscale_lock and args.refresh_protun_lock:

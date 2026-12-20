@@ -32,7 +32,7 @@ jobs:
               return json.loads(subprocess.check_output(["gh", "api", path]))
 
           def skip(reason):
-              print(f"Manual review required - {reason}")
+              print(f"::notice::Manual review required - {reason}")
               raise SystemExit(0)
 
           with open(os.environ["GITHUB_EVENT_PATH"]) as event:
@@ -56,7 +56,7 @@ jobs:
           if branch.startswith("dependabot/github_actions/"):
               pin = re.compile(r"( *(?:- )?uses: [\w./-]+)@[0-9a-f]{40} # v?(\d+)\.\d+\.\d+ *")
               for f in files:
-                  if not re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", f["filename"]):
+                  if not re.fullmatch(r"\.github/(?:workflows/[\w.-]+|actions/[\w.-]+/action)\.ya?ml", f["filename"]):
                       skip("outside workflows")
                   lines = f.get("patch", "").splitlines()
                   def pins(sign):

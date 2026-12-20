@@ -9,6 +9,11 @@ test "$(git rev-parse HEAD)" = "${GITHUB_SHA:?Missing build commit}"
   cd "$APK_DIR"
   test "$(sed -n '1p' provenance.txt)" = "$GITHUB_SHA"
   test "$(sed -n '2p' provenance.txt)" = "${PATCH_SHA:-}"
+  test ! -L toolchain.txt
+  test "$(wc -l < toolchain.txt)" = 3
+  sed -n '1p' toolchain.txt | grep -Ex 'ghcr[.]io/openwrt/sdk@sha256:[0-9a-f]{64}'
+  sed -n '2p' toolchain.txt | grep -Ex '[0-9]+[.][0-9]+[.][0-9]+'
+  sed -n '3p' toolchain.txt | grep -Ex '[0-9a-f]{40}'
   diff <(tail -n +3 provenance.txt) <(sha256sum -- *.apk)
 )
 shopt -s nullglob
@@ -48,6 +53,8 @@ for package in "${package_names[@]}"; do
   fi
 done
 cp -- "${apks[@]}" build/
+(cd build && sha256sum -- *.apk > SHA256SUMS)
+cp -- "$APK_DIR/toolchain.txt" build/toolchain.txt
 git add -- build/
 if git diff --cached --quiet; then
   echo 'The APKs in build/ are already up to date'
