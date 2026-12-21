@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=protun-openwrt
 PKG_VERSION:=4.0.1
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_SOURCE:=protunnext-$(PKG_VERSION).tar.gz
 PKG_SOURCE_COMMIT:=1309425f2d0fee7e9b2d129f264932fe6975d7fe
