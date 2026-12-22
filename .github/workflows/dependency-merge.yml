@@ -1,19 +1,19 @@
 name: Queue Dependabot updates
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_run:
+    workflows: ["Build OpenWrt tools APKs"]
+    types: [completed]
 
 permissions: {}
 
 jobs:
   queue:
     if: >-
-      github.actor == 'dependabot[bot]' &&
-      github.event.pull_request.user.id == 49699333 &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.head_ref, 'dependabot/') &&
-      !github.event.pull_request.draft
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.id == 49699333 &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -36,9 +36,22 @@ jobs:
               raise SystemExit(0)
 
           with open(os.environ["GITHUB_EVENT_PATH"]) as event:
-              pr = json.load(event)["pull_request"]
+              run = json.load(event)["workflow_run"]
           repo = os.environ["GITHUB_REPOSITORY"]
-          sha = pr["head"]["sha"]
+          sha = run["head_sha"]
+          if not re.fullmatch("[0-9a-f]{40}", sha):
+              skip("invalid run revision")
+          pulls = [item for item in api(f"repos/{repo}/commits/{sha}/pulls")
+                   if item["state"] == "open" and item["head"]["sha"] == sha
+                   and item["base"]["ref"] == "main" and item["user"]["id"] == 49699333]
+          if len(pulls) != 1:
+              skip("no unique open dependency update")
+          pr = api(f"repos/{repo}/pulls/{int(pulls[0]['number'])}")
+          if (pr["state"] != "open" or pr["draft"] or pr["user"]["id"] != 49699333
+                  or pr["base"]["ref"] != "main" or pr["head"]["sha"] != sha
+                  or pr["head"]["ref"] != run["head_branch"]
+                  or (pr["head"]["repo"] or {}).get("full_name") != repo):
+              skip("stale or foreign dependency update")
           if pr["commits"] != 1 or pr.get("auto_merge"):
               skip("expected a single new commit")
           data = api(f"repos/{repo}/commits/{sha}")
@@ -54,7 +67,7 @@ jobs:
           paths = {f["filename"] for f in files}
           branch = pr["head"]["ref"]
           if branch.startswith("dependabot/github_actions/"):
-              pin = re.compile(r"( *(?:- )?uses: [\w./-]+)@[0-9a-f]{40} # v?(\d+)\.\d+\.\d+ *")
+              pin = re.compile(r"( *(?:- )?uses: [\w./-]+)@[0-9a-f]{40} # v?(\d+)\.(\d+)\.(\d+) *")
               for f in files:
                   if not re.fullmatch(r"\.github/(?:workflows/[\w.-]+|actions/[\w.-]+/action)\.ya?ml", f["filename"]):
                       skip("outside workflows")
@@ -65,8 +78,9 @@ jobs:
                       if not matches or not all(matches) or len(matches) * 2 != f["changes"]:
                           skip("expected only pinned action upgrades")
                       return [m.groups() for m in matches]
-                  if pins("-") != pins("+"):
-                      skip("action name or major version changed")
+                  for old, new in zip(pins("-"), pins("+"), strict=True):
+                      if old[:2] != new[:2] or tuple(map(int, old[2:])) >= tuple(map(int, new[2:])):
+                          skip("expected a same-major action upgrade")
           elif branch.startswith("dependabot/npm_and_yarn/tools/opencode/"):
               if paths != {"tools/opencode/package.json", "tools/opencode/package-lock.json"}:
                   skip("outside the CLI manifest and lockfile")
