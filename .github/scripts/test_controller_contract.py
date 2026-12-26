@@ -85,6 +85,13 @@ curl() {
         "$FIXTURE/proton-stealth" stop || return 1
     fi
     [ "${FAIL_PROBE:-}" != "$1" ] || return 1
+    case "$*" in
+        *generate_204*)
+            [ "$2" = --interface ] && [ "$3" = pt-proton ] || return 1
+            echo "${BACKUP_CODE:-204}"
+            return 0;;
+    esac
+    [ "${FAIL_PRIMARY:-}" != "$1" ] || return 1
     echo 'ip=192.0.2.20'
 }
 . "$FIXTURE/backend.sh"
@@ -249,6 +256,19 @@ class ControllerContract(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.run_dir / "stealth-health.json").exists())
                 self.assertEqual(self.invoke("health").returncode, 0)
+
+    def test_secondary_origin_requires_same_family_and_exact_status(self):
+        self.ready_worker()
+        for family in ("-4", "-6"):
+            with self.subTest(family=family):
+                result = self.invoke("health", FAIL_PRIMARY=family)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = (self.root / "probes").read_text().splitlines()[-3:]
+                self.assertEqual(calls, ["-4", family, "-6"])
+                for status in ("200", "302"):
+                    result = self.invoke("health", FAIL_PRIMARY=family, BACKUP_CODE=status)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((self.run_dir / "stealth-health.json").exists())
 
     def test_missing_stale_or_wrong_instance_never_confirms_readiness(self):
         for changes in ({"monotonic": 96}, {"instance": "old"}, {"boot_id": "old"},
