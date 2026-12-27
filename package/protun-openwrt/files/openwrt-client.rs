@@ -246,8 +246,8 @@ fn run(config: Config, private_key: Option<WgClientPrivateKey>, probe: bool) -> 
         Some(Box::new(move |fd| protect(fd, &uplink, mark))),
         cache,
     );
-    let deadline = Instant::now() + Duration::from_secs(config.connect_timeout_seconds);
-    let mut connected_once = false;
+    let budget = Duration::from_secs(config.connect_timeout_seconds);
+    let mut deadline = connection_deadline(None, false, Instant::now(), budget);
     let result = loop {
         if let Err(error) = status.heartbeat() { break Err(error); }
         if disk_cache.as_ref().is_some_and(DiskCache::failed) {
@@ -288,7 +288,7 @@ fn run(config: Config, private_key: Option<WgClientPrivateKey>, probe: bool) -> 
                 Ok(())
             };
         }
-        if !connected_once && Instant::now() >= deadline {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
             break Err(failure(
                 "VPN connection timed out; credentials and endpoint require live verification",
             ));
@@ -313,6 +313,12 @@ fn run(config: Config, private_key: Option<WgClientPrivateKey>, probe: bool) -> 
                 ) {
                     break Err(failure("TUN I/O failed; restarting requires a new device"));
                 }
+                deadline = connection_deadline(
+                    deadline,
+                    matches!(&state.connection_state, ConnectionState::Connected { .. }),
+                    Instant::now(),
+                    budget,
+                );
                 match state.connection_state {
                     ConnectionState::Connected { peer, agent_info } => {
                         if !config.protocol.allows(peer.protocol) {
@@ -320,7 +326,6 @@ fn run(config: Config, private_key: Option<WgClientPrivateKey>, probe: bool) -> 
                                 "Connected protocol does not match the configured selection",
                             ));
                         }
-                        connected_once = true;
                         eprintln!(
                             "protun: connected protocol={:?} peer={:?} port={}",
                             peer.protocol, peer.peer_id, peer.port
@@ -375,6 +380,20 @@ impl AgentEvents {
                 ErrorEvent::ApiError { .. } => self.api_failed.store(true, Ordering::Relaxed),
             }
         }
+    }
+}
+
+// Repeated progress notifications must not extend a connection attempt.
+fn connection_deadline(
+    previous: Option<Instant>,
+    connected: bool,
+    now: Instant,
+    budget: Duration,
+) -> Option<Instant> {
+    if connected {
+        None
+    } else {
+        Some(previous.unwrap_or_else(|| now + budget))
     }
 }
 
