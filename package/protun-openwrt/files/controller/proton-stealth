@@ -151,8 +151,13 @@ case "${1:-}" in
   }
   for family in 4 6; do
    if [ "$family" = 4 ]; then target='one.one.one.one:443:1.1.1.1'; else target='one.one.one.one:443:[2606:4700:4700::1111]'; fi
-   curl -"$family" --interface "$dev" --retry 2 --retry-delay 2 --retry-all-errors --retry-max-time 20 --connect-timeout 5 --max-time 8 -fsS --resolve "$target" https://one.one.one.one/cdn-cgi/trace > "$state/health$family.trace" 7>&- || { invalidate_health; exit 1; }
-   grep -q '^ip=' "$state/health$family.trace" || { invalidate_health; exit 1; }
+   if curl -"$family" --interface "$dev" --connect-timeout 3 --max-time 5 -fsS --resolve "$target" https://one.one.one.one/cdn-cgi/trace > "$state/health$family.trace" 7>&- &&
+      grep -q '^ip=.' "$state/health$family.trace"; then
+    continue
+   fi
+   # A redirect or portal landing page cannot confirm tunnel connectivity.
+   code="$(curl -"$family" --interface "$dev" --connect-timeout 2 --max-time 3 -fsS -o /dev/null -w '%{http_code}' https://www.google.com/generate_204 7>&-)" || code=''
+   [ "$code" = 204 ] || { invalidate_health; exit 1; }
   done
   current="$(vpn_engine_ready identity)" || exit 1
   [ "$identity" = "$current" ] || exit 1
